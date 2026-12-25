@@ -4,6 +4,8 @@ What changed in each version of TorrStream Lite. The newest is at the top; each 
 
 ## Unreleased
 
+## 0.2.13 (2026-12-25)
+
 - When connections fill up, peers that have already delivered verified video get the next available places first. A stalled stream can now replace a peer that stays connected without sending data.
 - The sidebar shows how much verified video is ready ahead of the player and, when there are enough recent reads, an estimate in seconds. The Playing badge also follows playback started on the TV.
 - Open **Download → Recent playback** to see whether the server was waiting for peers or for the player, and when playback recovered. The last 32 events stay in RAM.
