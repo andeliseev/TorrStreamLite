@@ -146,10 +146,8 @@ impl PeerStates {
         Ok(rx)
     }
 
-    pub fn reset_peer_backoff(&self, handle: PeerHandle) {
-        self.with_peer_mut(handle, "reset_peer_backoff", |p| {
-            p.stats.reset_backoff();
-        });
+    pub fn on_verified_piece(&self, handle: PeerHandle) {
+        self.with_peer_mut(handle, "on_verified_piece", Peer::on_verified_piece);
     }
 
     pub fn mark_peer_not_needed(&self, handle: PeerHandle) -> Option<PeerState> {

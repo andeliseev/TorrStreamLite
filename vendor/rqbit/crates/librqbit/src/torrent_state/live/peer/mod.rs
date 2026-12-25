@@ -31,8 +31,9 @@ pub(crate) struct Peer {
     state: PeerState,
     pub stats: stats::atomic::PeerStats,
     pub outgoing_address: Option<SocketAddr>,
-    /// When we last started connecting to it.
+    /// When we last started connecting, cleared once this connection delivered a piece.
     last_connect: Option<Instant>,
+    verified: bool,
 }
 
 impl Peer {
@@ -53,6 +54,7 @@ impl Peer {
             stats: Default::default(),
             outgoing_address: None,
             last_connect: None,
+            verified: false,
         }
     }
 
@@ -63,11 +65,33 @@ impl Peer {
             stats: Default::default(),
             state: Default::default(),
             last_connect: None,
+            verified: false,
         }
     }
 
-    /// True unless we started connecting to it less than `age` ago.
-    pub(crate) fn last_connect_is_older_than(&self, age: Duration) -> bool {
+    pub(crate) fn on_verified_piece(&mut self) {
+        self.verified = true;
+        self.stats.reset_backoff();
+        self.last_connect = None;
+    }
+
+    pub(crate) fn verified_on_connection(&self) -> bool {
+        self.verified && self.last_connect.is_none()
+    }
+
+    // A verified takeover or a sub-millisecond piece may have no timing sample.
+    pub(crate) fn playback_priority(&self) -> (bool, Duration) {
+        (
+            !self.verified,
+            self.stats
+                .counters
+                .average_piece_download_time()
+                .unwrap_or(Duration::MAX),
+        )
+    }
+
+    /// Rate-limit repeated closes without a piece, even if they look like idle closes.
+    pub(crate) fn can_retry_idle(&self, age: Duration) -> bool {
         self.last_connect.is_none_or(|at| at.elapsed() >= age)
     }
 
@@ -279,6 +303,10 @@ pub(crate) struct LivePeerState {
 
     // When the peer sends us data this is used to track if we asked for it.
     inflight_requests: HashSet<InflightRequest>,
+    // The first request after a gap, when the read timer may already be about to expire.
+    requests_since: Instant,
+    pub(super) last_data: Instant,
+    pub(super) retiring: bool,
 
     // Bounded tolerance for chunks that arrive after we cancel requests.
     // This is intentionally approximate: we track a count instead of storing every
@@ -307,6 +335,9 @@ impl LivePeerState {
             bitfield: BF::default(),
             seeder: false,
             inflight_requests: Default::default(),
+            requests_since: Instant::now(),
+            last_data: Instant::now(),
+            retiring: false,
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),
             tx,
@@ -327,11 +358,27 @@ impl LivePeerState {
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
+        if self.inflight_requests.is_empty() {
+            self.requests_since = Instant::now();
+        }
         self.inflight_requests.insert(chunk)
+    }
+
+    /// Called only when a read times out between messages. A burst that started
+    /// partway through the read gets the remainder of its own timeout.
+    pub(crate) fn remaining_read_time(&self, timeout: Duration) -> Option<Duration> {
+        if self.bitfield.is_empty() {
+            None
+        } else if self.inflight_requests.is_empty() {
+            Some(timeout)
+        } else {
+            timeout.checked_sub(self.requests_since.elapsed())
+        }
     }
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
+            self.last_data = Instant::now();
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -382,4 +429,44 @@ pub(crate) enum RemoveInflightRequestResult {
     Expected,
     LateCanceled,
     Unexpected,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use librqbit_core::lengths::Lengths;
+
+    #[test]
+    fn only_a_new_batch_of_requests_restarts_the_timeout() {
+        let (tx, _rx) = unbounded_channel();
+        let mut live = LivePeerState::new(Id20::default(), tx, false, ConnectionKind::Tcp);
+        let timeout = Duration::from_secs(15);
+        assert_eq!(live.remaining_read_time(timeout), None);
+        live.bitfield = BF::from_boxed_slice(vec![0x80].into_boxed_slice());
+        assert_eq!(live.remaining_read_time(timeout), Some(timeout));
+
+        let lengths = Lengths::new(32768, 32768).unwrap();
+        let piece = lengths.last_piece_id();
+        let mut chunks = lengths.iter_chunk_infos(piece);
+        let first = chunks.next().unwrap();
+        assert!(live.add_inflight_request(first));
+        live.requests_since = Instant::now() - Duration::from_secs(16);
+        assert!(live.add_inflight_request(chunks.next().unwrap()));
+        assert_eq!(live.remaining_read_time(timeout), None);
+        live.cancel_inflight_requests_for_piece(piece);
+        assert_eq!(live.remaining_read_time(timeout), Some(timeout));
+        assert!(live.add_inflight_request(first));
+        assert!(live.remaining_read_time(timeout).is_some());
+    }
+
+    #[test]
+    fn only_a_verified_piece_clears_the_idle_retry_delay() {
+        let mut peer = Peer::new_with_outgoing_address("127.0.0.1:1234".parse().unwrap());
+        let delay = Duration::from_secs(10);
+        peer.last_connect = Some(Instant::now());
+        peer.stats.reset_backoff();
+        assert!(!peer.can_retry_idle(delay));
+        peer.on_verified_piece();
+        assert!(peer.can_retry_idle(delay));
+    }
 }

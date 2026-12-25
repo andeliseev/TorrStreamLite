@@ -34,6 +34,8 @@
     torrent_size: files.reduce((sum, f) => sum + f[1], 0),
     download_speed: 2.31 * MiB,
     active_peers: 8,
+    standby_peers: 4,
+    playback: {file: 3, state: "streaming", ready_bytes: 72 * MiB, estimated_seconds: 31},
     stat: 3,
     error: null,
     preload_error: null,
@@ -73,7 +75,20 @@
       errors: [],
       local_control: true,
     }),
-    "/api/peers": () => ({ session: hash + ":1", sampled_at_ms: performance.now(), peer_limit: 20, peers: [] }),
+    "/api/peers": () => ({
+      session: hash + ":1", sampled_at_ms: performance.now(), peer_limit: 20,
+      peers: Array.from({length: 8}, (_, i) => ({
+        address: "192.0.2." + (i + 1) + ":51413", client: "BitTorrent",
+        connections: 1, received_bytes: (60 - i * 4 + performance.now() / 1000 * (8 - i) * .064) * MiB,
+      })),
+      events: [
+        {age_seconds: 7, message: "Video data arrived"},
+        {age_seconds: 8, message: "Peers connected"},
+        {age_seconds: 10, message: "Waiting for video data"},
+        {age_seconds: 11, message: "Player is reading again"},
+        {age_seconds: 81, message: "Waiting for the player to read"},
+      ],
+    }),
   };
   window.fetch = async (input) => {
     const path = new URL(typeof input === "string" ? input : input.url, location.href).pathname;

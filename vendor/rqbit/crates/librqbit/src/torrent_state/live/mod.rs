@@ -41,11 +41,12 @@
 
 pub mod peer;
 pub mod peers;
+mod recovery;
 pub mod stats;
 
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     net::{IpAddr, SocketAddr},
     num::NonZeroU32,
     sync::{
@@ -172,9 +173,9 @@ impl TorrentStateLocked {
 
 const FLUSH_BITV_EVERY_BYTES: u64 = 16 * 1024 * 1024;
 
-/// A peer set aside for closing an idle connection isn't tried again sooner than this
-/// after we last connected to it.
+/// Minimum time between attempts if an idle connection never delivered a piece.
 const SET_ASIDE_RECONNECT: Duration = Duration::from_secs(10);
+const MAX_RAM_CANDIDATES: usize = 256;
 
 pub enum AddIncomingPeerResult {
     Added,
@@ -200,6 +201,9 @@ pub struct TorrentStateLive {
 
     // The queue for peer manager to connect to them.
     peer_queue_tx: UnboundedSender<SocketAddr>,
+    // PEX, normal discovery and a recovery lookup can all add addresses.
+    candidate_admission: Mutex<()>,
+    recovery: recovery::Counters,
 
     finished_notify: Notify,
     new_pieces_notify: Notify,
@@ -295,6 +299,8 @@ impl TorrentStateLive {
             )),
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
+            candidate_admission: Mutex::new(()),
+            recovery: Default::default(),
             finished_notify: Notify::new(),
             down_speed_estimator,
             up_speed_estimator,
@@ -354,6 +360,7 @@ impl TorrentStateLive {
             let weak = Arc::downgrade(&state);
             state.spawn(debug_span!("ram_scheduler"), "ram_scheduler", async move {
                 let mut waiting = None;
+                let mut recovery = recovery::Watch::default();
                 loop {
                     if let Some(s) = weak.upgrade() {
                         let piece = s.prune_ram_requests()?;
@@ -362,6 +369,7 @@ impl TorrentStateLive {
                         if piece.is_some() && piece == waiting {
                             s.reconnect_a_peer_set_aside();
                         }
+                        recovery.tick(&s, piece);
                         waiting = piece;
                     } else {
                         return Ok(());
@@ -416,8 +424,8 @@ impl TorrentStateLive {
     /// that downloaded its pieces fastest, then those that never got one. The scheduler
     /// calls it every tick the piece goes on waiting, so as many come back as it takes and
     /// no more: the rest would hold a peer's upload slot for nothing until it closes on us
-    /// again. Not a peer we connected to less than `SET_ASIDE_RECONNECT` ago, so one that
-    /// keeps closing on us is tried that often at most. Call it without the state lock,
+    /// again. A connection that didn't deliver a piece has a minimum retry interval of
+    /// `SET_ASIDE_RECONNECT` to avoid a loop. Call it without the state lock,
     /// like every walk of the peer table.
     fn reconnect_a_peer_set_aside(&self) {
         if self.peers.stats.not_needed.load(Ordering::Relaxed) == 0 {
@@ -431,14 +439,9 @@ impl TorrentStateLive {
                 let peer = peer.value();
                 matches!(peer.get_state(), PeerState::NotNeeded)
                     && peer.outgoing_address == Some(peer.addr)
-                    && peer.last_connect_is_older_than(SET_ASIDE_RECONNECT)
+                    && peer.can_retry_idle(SET_ASIDE_RECONNECT)
             })
-            .min_by_key(|peer| {
-                let counters = &peer.value().stats.counters;
-                counters
-                    .average_piece_download_time()
-                    .unwrap_or(Duration::MAX)
-            })
+            .min_by_key(|peer| peer.value().playback_priority())
             .map(|peer| *peer.key());
         let queued = fastest.and_then(|addr| {
             self.peers
@@ -715,8 +718,28 @@ impl TorrentStateLive {
         mut peer_queue_rx: UnboundedReceiver<SocketAddr>,
     ) -> crate::Result<()> {
         let state = self;
+        let ram = state.files.ram_cache_slots().is_some();
+        let mut pending = VecDeque::new();
         loop {
-            let addr = peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?;
+            if pending.is_empty() {
+                pending.push_back(peer_queue_rx.recv().await.ok_or(Error::TorrentIsNotLive)?);
+            }
+            // Choose *after* a slot opens. A fast peer can rejoin while
+            // the first untried address is still waiting for that slot.
+            state.recovery.queued.store(true, Ordering::Relaxed);
+            let permit = state.peer_semaphore.clone().acquire_owned().await?;
+            state.recovery.queued.store(false, Ordering::Relaxed);
+            if ram {
+                while pending.len() < MAX_RAM_CANDIDATES {
+                    let Ok(addr) = peer_queue_rx.try_recv() else {
+                        break;
+                    };
+                    pending.push_back(addr);
+                }
+            }
+            let Some(addr) = state.pop_candidate(&mut pending) else {
+                continue;
+            };
             if state.shared.options.disable_upload() && state.is_finished_and_no_active_streams() {
                 debug!(?addr, "ignoring peer as we are finished");
                 state.peers.mark_peer_not_needed(addr);
@@ -763,7 +786,6 @@ impl TorrentStateLive {
                 continue;
             }
 
-            let permit = state.peer_semaphore.clone().acquire_owned().await?;
             state.spawn(
                 debug_span!(parent: state.shared.span.clone(), "manage_peer", peer = ?addr),
                 format!("[{}][addr={addr}]manage_peer", state.shared.id),
@@ -833,7 +855,11 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn add_peer_if_not_seen(&self, addr: SocketAddr) -> crate::Result<bool> {
-        if self.files.ram_cache_slots().is_some() && self.peers.states.len() >= 256 {
+        let admission = self
+            .files
+            .ram_cache_slots()
+            .map(|_| self.candidate_admission.lock());
+        if admission.is_some() && self.peers.states.len() >= MAX_RAM_CANDIDATES {
             return Ok(false);
         }
         match self.peers.add_if_not_seen(addr) {
@@ -1029,13 +1055,20 @@ impl TorrentStateLive {
     }
 
     pub(crate) fn reconnect_all_not_needed_peers(&self) {
-        self.peers
-            .states
-            .iter_mut()
-            .filter_map(|mut p| p.value_mut().reconnect_not_needed_peer(&self.peers))
-            .map(|socket_addr| self.peer_queue_tx.send(socket_addr))
-            .take_while(|r| r.is_ok())
-            .last();
+        let mut ready = Vec::new();
+        for mut p in self.peers.states.iter_mut() {
+            if let Some(addr) = p.value_mut().reconnect_not_needed_peer(&self.peers) {
+                if self.files.ram_cache_slots().is_some() {
+                    ready.push((p.value().playback_priority(), addr));
+                } else {
+                    let _ = self.peer_queue_tx.send(addr);
+                }
+            }
+        }
+        ready.sort_unstable_by_key(|r| r.0);
+        for (_, addr) in ready {
+            let _ = self.peer_queue_tx.send(addr);
+        }
     }
 
     async fn task_send_pex_to_peer(
@@ -1127,6 +1160,7 @@ const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
 
 struct PeerFlowControl {
     i_am_choked: bool,
+    ever_unchoked: bool,
     request_window: usize,
 }
 
@@ -1134,6 +1168,7 @@ impl PeerFlowControl {
     fn new(max_request_window: usize) -> Self {
         Self {
             i_am_choked: true,
+            ever_unchoked: false,
             request_window: max_request_window,
         }
     }
@@ -1379,16 +1414,15 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     /// a minute, then six, and a seek found no one to download from. A peer that has told
     /// us what it has, lets us download, and owes us no chunks may stay quiet. One that
     /// keeps us choked still goes, so it doesn't hold a peer slot.
-    fn may_stay_quiet(&self) -> bool {
-        self.state.files.ram_cache_slots().is_some()
-            && !self.is_choked()
-            && self
-                .state
-                .peers
-                .with_live(self.addr, |live| {
-                    !live.bitfield.is_empty() && live.requested_inflight_count() == 0
-                })
-                .unwrap_or(false)
+    fn remaining_read_time(&self, timeout: Duration) -> Option<Duration> {
+        self.state.files.ram_cache_slots()?;
+        if self.is_choked() {
+            return None;
+        }
+        self.state
+            .peers
+            .with_live(self.addr, |live| live.remaining_read_time(timeout))
+            .flatten()
     }
 }
 
@@ -1490,14 +1524,19 @@ impl PeerHandler {
         // until a piece is wanted: `reconnect_a_peer_set_aside`, and all of them with every
         // new stream (`reconnect_all_not_needed_peers`). Only when the connection ended:
         // a peer we dropped for what it sent still waits out its backoff.
+        // A peer may first take its upload slot back (Choke), then close or
+        // go silent. Only peers that unchoked us on THIS connection qualify.
         let closed = matches!(
             error,
-            Error::PeerDisconnected | Error::Read(_) | Error::Write(_)
+            Error::PeerDisconnected
+                | Error::Read(_)
+                | Error::Write(_)
+                | Error::Timeout("waiting for peer message")
         );
         if closed
             && asked_nothing
             && !self.incoming
-            && !self.is_choked()
+            && self.lock_flow_control("idle disconnect").ever_unchoked
             && self.state.files.ram_cache_slots().is_some()
         {
             debug!("peer closed a connection we asked nothing on, setting it aside");
@@ -1987,7 +2026,11 @@ impl PeerHandler {
 
     fn on_i_am_unchoked(&self) {
         trace!("we are unchoked");
-        self.lock_flow_control("i_am_choked = false").i_am_choked = false;
+        {
+            let mut flow = self.lock_flow_control("i_am_choked = false");
+            flow.i_am_choked = false;
+            flow.ever_unchoked = true;
+        }
         self.notify_request_slots_changed();
     }
 
@@ -2196,7 +2239,7 @@ impl PeerHandler {
                     if !taken_over {
                         counters.on_piece_completed(piece_len, full_piece_download_time);
                     }
-                    state.peers.reset_peer_backoff(addr);
+                    state.peers.on_verified_piece(addr);
 
                     trace!(piece = index, "successfully downloaded and verified");
 

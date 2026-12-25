@@ -158,17 +158,16 @@ impl ReadBuf {
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
     ) -> Result<Message<'_>> {
-        self.read_message_or_wait(conn, timeout, || false).await
+        self.read_message_or_wait(conn, timeout, || None).await
     }
 
-    /// Reads a message, like `read_message`, but between messages a read that times out is
-    /// tried again for as long as `quiet_is_fine()`: a peer that was asked for nothing may have
-    /// nothing to say. A message cut short still times out.
+    /// Only between messages, allow more time if the peer was idle during the read.
+    /// A message cut short still times out.
     pub async fn read_message_or_wait(
         &mut self,
         conn: &mut BoxAsyncReadVectored,
         timeout: Duration,
-        quiet_is_fine: impl Fn() -> bool,
+        remaining: impl Fn() -> Option<Duration>,
     ) -> Result<Message<'_>> {
         loop {
             let err = {
@@ -207,16 +206,23 @@ impl ReadBuf {
                         }
                         // Reads are poll-based, so one that timed out took nothing and can
                         // be started again.
+                        let mut wait = timeout;
                         let size = loop {
                             match with_timeout(
-                                "reading",
-                                timeout,
+                                if self.len == 0 {
+                                    "waiting for peer message"
+                                } else {
+                                    "reading"
+                                },
+                                wait,
                                 conn.read_vectored(&mut self.unfilled_ioslices())
-                                    .map_err(Error::Write),
+                                    .map_err(Error::Read),
                             )
                             .await
                             {
-                                Err(Error::Timeout(_)) if self.len == 0 && quiet_is_fine() => {}
+                                Err(e @ Error::Timeout(_)) if self.len == 0 => {
+                                    wait = remaining().filter(|d| !d.is_zero()).ok_or(e)?;
+                                }
                                 r => break r?,
                             }
                         };
@@ -459,7 +465,8 @@ mod tests {
             let reader = listener.accept().await.unwrap().0.into_split().0;
             let mut reader: BoxAsyncReadVectored = Box::new(reader);
             let mut rb = ReadBuf::new();
-            rb.read_message_or_wait(&mut reader, Duration::from_millis(100), || quiet_is_fine)
+            let timeout = Duration::from_millis(100);
+            rb.read_message_or_wait(&mut reader, timeout, || quiet_is_fine.then_some(timeout))
                 .await
                 .map(|m| matches!(m, Message::KeepAlive))
         };

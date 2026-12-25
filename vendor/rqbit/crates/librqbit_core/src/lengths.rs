@@ -76,8 +76,8 @@ impl Lengths {
     ) -> crate::Result<Lengths> {
         let total_length = torrent
             .iter_file_details_raw(encoding_rs::UTF_8)?
-            .map(|d| d.len)
-            .sum();
+            .try_fold(0u64, |sum, d| sum.checked_add(d.len))
+            .ok_or(Error::BadTorrentTooLarge)?;
         Lengths::new(total_length, torrent.piece_length)
     }
 
@@ -85,13 +85,24 @@ impl Lengths {
         if total_length == 0 {
             return Err(Error::BadTorrentZeroLength);
         }
-        let total_pieces = total_length.div_ceil(piece_length as u64) as u32;
+        if piece_length == 0 {
+            return Err(Error::BadTorrentZeroPieceLength);
+        }
+        let total_pieces = u32::try_from(total_length.div_ceil(piece_length as u64))
+            .map_err(|_| Error::BadTorrentTooLarge)?;
+        let chunks_per_piece = piece_length.div_ceil(CHUNK_SIZE);
+        let last_piece_length = last_element_size(total_length, piece_length as u64) as u32;
+        // Absolute chunk indices and the piece count are both u32.
+        (total_pieces - 1)
+            .checked_mul(chunks_per_piece)
+            .and_then(|n| n.checked_add(last_piece_length.div_ceil(CHUNK_SIZE)))
+            .ok_or(Error::BadTorrentTooLarge)?;
         Ok(Self {
             piece_length,
             total_length,
-            chunks_per_piece: (piece_length as u64).div_ceil(CHUNK_SIZE as u64) as u32,
+            chunks_per_piece,
             last_piece_id: total_pieces - 1,
-            last_piece_length: last_element_size(total_length, piece_length as u64) as u32,
+            last_piece_length,
         })
     }
 
@@ -303,6 +314,18 @@ mod tests {
 
     fn make_lengths() -> Lengths {
         Lengths::new(1174243328, 262144).unwrap()
+    }
+
+    #[test]
+    fn lengths_require_nonzero_pieces_and_representable_indices() {
+        assert!(Lengths::new(1, 0).is_err());
+        assert!(Lengths::new(u64::from(u32::MAX) + 1, 1).is_err());
+        let limit = u64::from(u32::MAX) * u64::from(CHUNK_SIZE);
+        assert_eq!(
+            Lengths::new(limit, 2 * CHUNK_SIZE).unwrap().total_chunks(),
+            u32::MAX
+        );
+        assert!(Lengths::new(limit + 1, 2 * CHUNK_SIZE).is_err());
     }
 
     #[test]

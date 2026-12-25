@@ -1,0 +1,246 @@
+//! Diagnostics for the HTTP readers. No torrent handles, paths, URLs or peer
+//! addresses. Everything here is bounded independently of the size of the file.
+use librqbit::ManagedTorrent;
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+const EVENT_LIMIT: usize = 32;
+const SLOW: Duration = Duration::from_secs(2);
+
+#[derive(Default, Clone)]
+pub struct History(VecDeque<(Instant, &'static str)>);
+
+impl History {
+    pub fn push(&mut self, message: &'static str) {
+        if self.0.len() == EVENT_LIMIT {
+            self.0.pop_front();
+        }
+        self.0.push_back((Instant::now(), message));
+    }
+
+    pub fn events(&self) -> Vec<Value> {
+        self.0
+            .iter()
+            .rev()
+            .map(|(at, message)| json!({"age_seconds": at.elapsed().as_secs(), "message": message}))
+            .collect()
+    }
+}
+
+// One per HTTP response with a reader permit. HEAD and preload don't count.
+struct Stream {
+    id: u64,
+    file: usize,
+    position: u64,
+    end: u64,
+    length: u64,
+    sending: bool,
+    changed: Instant,
+    reported: bool,
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Stream {
+    fn report_wait(&mut self, history: &mut History) {
+        if !self.reported && self.changed.elapsed() >= SLOW {
+            self.reported = true;
+            history.push(if self.sending {
+                "Waiting for the player to read"
+            } else {
+                "Waiting for video data"
+            });
+        }
+    }
+
+    fn state(&self) -> &'static str {
+        if self.changed.elapsed() < SLOW {
+            "streaming"
+        } else if self.sending {
+            "waiting_for_player"
+        } else {
+            "waiting_for_data"
+        }
+    }
+
+    // Sample completed HTTP handoffs roughly once per second. Skip the
+    // initial burst, long gaps, and startup buffering. This is a consumption
+    // estimate, never a measurement of the player's private buffer.
+    fn sample(&mut self, now: Instant) {
+        if self
+            .samples
+            .back()
+            .is_some_and(|(t, _)| now.duration_since(*t) < Duration::from_secs(1))
+        {
+            return;
+        }
+        if self.samples.len() == 13 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, self.position));
+    }
+
+    fn seconds(&self, ready: u64) -> Option<u64> {
+        if self.changed.elapsed() >= SLOW || self.samples.len() < 6 {
+            return None;
+        }
+        let (start, from) = *self.samples.get(1)?;
+        let (end, to) = *self.samples.back()?;
+        let bytes = to.checked_sub(from)?;
+        if bytes == 0 {
+            return None;
+        }
+        Some((ready as f64 * end.duration_since(start).as_secs_f64() / bytes as f64).round() as u64)
+    }
+}
+
+#[derive(Default)]
+pub struct Playback {
+    pub history: History,
+    streams: Vec<Stream>,
+    peers_online: Option<bool>,
+    counts: (u64, u64, u64),
+}
+
+impl Playback {
+    pub fn open(&mut self, id: u64, file: usize, start: u64, length: u64) {
+        self.streams.push(Stream {
+            id,
+            file,
+            position: start,
+            end: start + length,
+            length,
+            sending: false,
+            changed: Instant::now(),
+            reported: false,
+            samples: Default::default(),
+        });
+        self.history.push("Player opened a range");
+    }
+
+    // Bytes already handed to the HTTP producer are outside the verified
+    // read-ahead. Waiting for the client and waiting for data are distinct.
+    pub fn advance(&mut self, id: u64, read: usize) {
+        let Some(s) = self.streams.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        let now = Instant::now();
+        // A wait can end between two one-second observations.
+        s.report_wait(&mut self.history);
+        if s.reported {
+            s.samples.clear();
+            self.history.push(if s.sending {
+                "Player is reading again"
+            } else {
+                "Video data arrived"
+            });
+        }
+        s.reported = false;
+        s.changed = now;
+        s.sending = read != 0;
+        s.position += read as u64;
+        if !s.sending {
+            s.sample(now);
+        }
+    }
+
+    pub fn close(&mut self, id: u64, reason: &'static str) {
+        if let Some(i) = self.streams.iter().position(|s| s.id == id) {
+            self.streams.swap_remove(i).report_wait(&mut self.history);
+        }
+        self.history.push(reason);
+    }
+
+    // Called even with the control page closed.
+    pub fn observe(&mut self, online: bool, counts: (u64, u64, u64)) {
+        if self.peers_online.replace(online) == Some(!online) {
+            self.history.push(if online {
+                "Peers connected"
+            } else {
+                "No peers connected"
+            });
+        }
+        for s in &mut self.streams {
+            s.report_wait(&mut self.history);
+        }
+        if counts.1 > self.counts.1 {
+            self.history.push("Released an unresponsive peer");
+        }
+        if counts.0 > self.counts.0 {
+            self.history.push("Moved a verified peer up the queue");
+        }
+        if counts.2 > self.counts.2 {
+            self.history.push("Searching DHT for more peers");
+        }
+        self.counts = counts;
+    }
+
+    fn primary(&self) -> Option<&Stream> {
+        // A short probe of an index at the end of a movie shouldn't replace
+        // the main stream in the display. For equal lengths prefer the latest.
+        self.streams.iter().max_by_key(|s| (s.length, s.id))
+    }
+
+    pub fn snapshot(&self, torrent: &ManagedTorrent) -> Option<Value> {
+        let s = self.primary()?;
+        let ready = torrent.ready_bytes(s.file, s.position, s.end - s.position)?;
+        Some(json!({
+            "file": s.file + 1, "position": s.position, "state": s.state(),
+            "ready_bytes": ready, "estimated_seconds": s.seconds(ready),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_probe_does_not_replace_playback() {
+        let mut p = Playback::default();
+        p.open(1, 0, 100, 1000);
+        p.open(2, 1, 0, 100);
+        p.advance(1, 256);
+        assert_eq!(p.primary().unwrap().position, 356);
+        p.close(1, "Closed");
+        assert_eq!(p.primary().unwrap().id, 2);
+        p.close(2, "Closed");
+        assert!(p.primary().is_none());
+    }
+
+    #[test]
+    fn estimate_excludes_startup_and_expires_on_pause() {
+        let mut p = Playback::default();
+        p.open(1, 0, 0, 10000);
+        let s = &mut p.streams[0];
+        let now = Instant::now();
+        assert_eq!(s.seconds(500), None);
+        s.sample(now - Duration::from_secs(6));
+        for n in 1..=6 {
+            s.position = 4096 + n * 100;
+            s.sample(now - Duration::from_secs(6 - n));
+        }
+        assert_eq!(s.seconds(500), Some(5));
+        s.changed -= SLOW;
+        s.sending = true;
+        assert_eq!(s.seconds(500), None);
+        p.observe(true, (0, 0, 0));
+        p.advance(1, 0);
+        assert_eq!(p.primary().unwrap().seconds(500), None);
+        assert_eq!(p.history.0.back().unwrap().1, "Player is reading again");
+    }
+
+    #[test]
+    fn diagnostics_are_bounded_and_newest_first() {
+        let mut h = History::default();
+        for _ in 0..100 {
+            h.push("Old");
+        }
+        h.push("Last");
+        let events = h.events();
+        assert_eq!(events.len(), EVENT_LIMIT);
+        assert_eq!(events[0]["message"], "Last");
+    }
+}

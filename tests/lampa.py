@@ -162,6 +162,7 @@ def main():
             assert time.monotonic() - started < 2
             assert 0 < progress['preload_size'] <= 6 * 1048576 // 4
             assert progress['preloaded_bytes'] < progress['preload_size']
+            assert api('/api/status', origin=base)['torrent']['playback'] is None
             # A repeated preload must not allocate a second reader/window.
             api(stream + '&preload', timeout=2)
             peer_samples = []
@@ -223,7 +224,12 @@ def main():
             api('/torrents', {'action': 'drop', 'hash': hash_value})
             status = api('/api/status', origin=base)
             assert status['cache']['allocated_bytes'] == 0 and status['torrent'] is None
-            assert api('/api/peers', origin=base)['peers'] == []
+            diagnostics = api('/api/peers', origin=base)
+            assert diagnostics['peers'] == [] and diagnostics['session'] is None
+            events = diagnostics['events']
+            assert 1 < len(events) <= 32 and events[0]['message'] == 'Torrent dropped'
+            assert all(set(event) == {'age_seconds', 'message'} for event in events)
+            assert all(s not in json.dumps(events) for s in (hash_value, 'movie.mkv', '127.0.0.1', torrent_url))
             assert api('/viewed', {'action': 'list', 'hash': hash_value}) == []
             assert not list(Path(tmp).iterdir())
             mark('Stopping preload releases RAM and does not write payload/history files')
@@ -234,6 +240,15 @@ def main():
                 assert response.read() == payload(swarm.prefix, 10003)
             assert api('/api/status', origin=base)['torrent']['hash'] == hash_value
             mark('A dropped torrent comes back when Lampa plays it by hash')
+
+            api('/torrents', {'action': 'drop', 'hash': hash_value})
+            api('/torrents', {'action': 'rem', 'hash': hash_value})
+            assert api('/api/peers', origin=base)['events'] == []
+            # With no remembered URL and DHT disabled a bare hash can't load.
+            error(400, stream + '&play')
+            assert api('/api/status', origin=base)['torrent'] is None
+            api('/torrents', {'action': 'add', 'link': torrent_url})
+            mark('Remove clears the remembered link even after a drop')
 
             # Lampa adds the next torrent before it drops the one it played last.
             def lampa_add(link, title):

@@ -53,12 +53,13 @@
             </span>
           </button>
           <div class="stat">
-            <span class="stat-label">Cache</span>
+            <span class="stat-label">Cache used</span>
             <span class="stat-value" id="cache">
               0.0
               <small>/ 96 MiB</small>
             </span>
             <div class="meter" aria-hidden="true"><div id="meter"></div></div>
+            <span id="ahead" hidden></span>
           </div>
           <div class="stat">
             <span class="stat-label">
@@ -400,6 +401,17 @@
           <small>Mbps</small>
         </p>
         <p id="peer-error" class="error" role="alert" hidden></p>
+        <div id="buffer-info" hidden>
+          <strong id="buffer-ready"></strong>
+          <p class="hint">
+            Verified data ahead of the current request. Time is estimated from
+            recent reads by the player.
+          </p>
+        </div>
+        <details id="history" hidden>
+          <summary>Recent playback</summary>
+          <ol id="events"></ol>
+        </details>
         <div class="peer-scroll">
           <table id="peer-table" class="peers" hidden>
             <thead>

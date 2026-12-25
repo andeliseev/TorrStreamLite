@@ -479,6 +479,12 @@ impl PieceTracker {
         })
     }
 
+    pub(crate) fn stalled_owner(&self, piece: u32) -> Option<PeerHandle> {
+        let id = self.chunks.get_lengths().validate_piece_index(piece)?;
+        let info = self.inflight.get(&id)?;
+        (self.last_heard(info).elapsed() >= RAM_STALL).then_some(info.peer)
+    }
+
     /// When the piece's peer last sent a chunk of any piece, or took this one if that's later.
     fn last_heard(&self, info: &InflightPiece) -> Instant {
         self.last_delivery

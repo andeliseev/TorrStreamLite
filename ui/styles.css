@@ -377,10 +377,20 @@ button.stat:hover {
   gap: 3px;
   font-size: 12px;
   color: var(--accent);
+  white-space: normal;
+}
+#standby::before {
+  content: " · ";
 }
 .stat-note svg {
   width: 13px;
   height: 13px;
+}
+#ahead {
+  margin-top: 4px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
 }
 .meter {
   width: 100%;
@@ -868,6 +878,39 @@ button.stat:hover {
 .peer-scroll {
   max-height: 46vh;
 }
+#buffer-info {
+  margin-bottom: 12px;
+}
+#buffer-ready {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+#history {
+  margin: 0 0 16px;
+  padding: 10px 0;
+  border-block: 1px solid var(--border);
+  font-size: 12px;
+}
+#history summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--accent);
+}
+#events {
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 22vh;
+  overflow: auto;
+}
+#events li {
+  display: grid;
+  grid-template-columns: 66px 1fr;
+  padding: 3px 0;
+}
+#events span {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
 .peers {
   width: 100%;
   border-collapse: collapse;
@@ -1001,9 +1044,24 @@ button.stat:hover {
   }
   .stat {
     padding: 6px;
+    grid-template-columns: minmax(0, 1fr);
   }
   .stat-value {
     font-size: 15px;
+    white-space: normal;
+  }
+  #standby {
+    display: block;
+  }
+  #standby::before {
+    content: none;
+  }
+  .stat-note svg {
+    flex-shrink: 0;
+  }
+  #ahead,
+  .stat-note {
+    font-size: 11px;
   }
   .tv {
     grid-area: tv;

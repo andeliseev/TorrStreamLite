@@ -143,6 +143,16 @@ impl TorrentStreams {
         RamWindow::interleave(&queues, limit.try_into().unwrap_or(u32::MAX))
     }
 
+    // A waker means a read actually returned Pending. A full HTTP send
+    // queue (for example during a pause) does not count as a blocked read.
+    pub(crate) fn waiting_for(&self, lengths: &Lengths, piece: u32) -> bool {
+        self.streams.iter().any(|s| {
+            s.waker.is_some()
+                && s.current_piece(lengths)
+                    .is_some_and(|p| p.id.get() == piece)
+        })
+    }
+
     pub(crate) fn wake_streams_on_piece_completed(
         &self,
         piece_id: ValidPieceIndex,
@@ -356,7 +366,32 @@ impl Drop for FileStream {
     }
 }
 
+fn contiguous_bytes(have: &crate::type_aliases::BS, piece_size: u64, start: u64, len: u64) -> u64 {
+    let first = (start / piece_size) as usize;
+    let count = have.get(first..).map_or(0, |bits| bits.leading_ones());
+    (count as u64 * piece_size)
+        .saturating_sub(start % piece_size)
+        .min(len)
+}
+
 impl ManagedTorrent {
+    /// Verified, immediately readable bytes from a file-relative offset.
+    /// A later cached range beyond a gap cannot keep this reader playing.
+    pub fn ready_bytes(&self, file: usize, position: u64, limit: u64) -> Option<u64> {
+        let metadata = self.metadata.load_full()?;
+        let fi = metadata.file_infos.get(file)?;
+        let len = fi.len.checked_sub(position)?.min(limit);
+        self.with_chunk_tracker(|ct| {
+            contiguous_bytes(
+                ct.get_have_pieces().as_slice(),
+                metadata.lengths().default_piece_length() as u64,
+                fi.offset_in_torrent + position,
+                len,
+            )
+        })
+        .ok()
+    }
+
     fn wake_stream_downloads(&self) {
         self.with_state(|s| {
             if let crate::ManagedTorrentState::Live(l) = s {
@@ -497,4 +532,16 @@ impl FileStream {
     pub fn len(&self) -> u64 {
         self.file_len
     }
+}
+
+#[test]
+fn ready_bytes_stop_at_the_first_gap_and_range_end() {
+    // File begins in the middle of piece zero. Pieces zero, one and three are verified.
+    let have = crate::type_aliases::BS::from_slice(&[0b11010000]);
+    assert_eq!(contiguous_bytes(have, 16, 5, 59), 27);
+    assert_eq!(contiguous_bytes(have, 16, 5, 7), 7);
+    assert_eq!(contiguous_bytes(have, 16, 32, 32), 0);
+    assert_eq!(contiguous_bytes(have, 16, 39, 25), 0);
+    assert_eq!(contiguous_bytes(have, 16, 48, 9), 9);
+    assert_eq!(contiguous_bytes(have, 16, 55, 0), 0);
 }

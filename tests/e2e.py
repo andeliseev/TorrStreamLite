@@ -63,7 +63,7 @@ def recv_exact(sock, n):
     return bytes(out)
 
 class Swarm:
-    def __init__(self, size_mib, corrupt=False, source=None, stalling_peer=False, peers=1, peer_mbps=0, metadata_delay=0, idle_kick=0):
+    def __init__(self, size_mib, corrupt=False, source=None, stalling_peer=False, peers=1, peer_mbps=0, metadata_delay=0, idle_kick=0, choke_before_kick=False, choked_peers=0):
         self.source = Path(source) if source else None
         self.metadata_delay = metadata_delay  # seconds before each answer to a magnet link's metadata request
         self.prefix = 0 if source else PIECE + 123
@@ -76,6 +76,7 @@ class Swarm:
         self.info_hash = hashlib.sha1(self.info).digest()
         self.corrupt = corrupt; self.corrupted = False; self.lock = threading.Lock()
         self.bytes_served = 0; self.stalled_requests = 0
+        self.serving_ports = []
         # Seconds after which a peer closes a connection that's interested, unchoked and asks for
         # nothing, as qBittorrent's engine does after 60 (libtorrent's timed_out_no_request);
         # 0 for never. `connections` and `kicked` count what the serving peers accepted and closed.
@@ -101,6 +102,7 @@ class Swarm:
                         try: part=s.recv(n-len(out))
                         except socket.timeout:
                             if not kick: raise
+                            if choke_before_kick: send(b'\x00')
                             with swarm.lock: swarm.kicked+=1
                             raise EOFError()
                         if not part: raise EOFError()
@@ -109,7 +111,9 @@ class Swarm:
                 try:
                     handshake=recv_exact(s,68)
                     if handshake[28:48]!=swarm.info_hash: return
-                    with swarm.lock: swarm.connections+=1
+                    with swarm.lock:
+                        swarm.connections+=1
+                        swarm.serving_ports.append(self.server.server_address[1])
                     s.sendall(b'\x13BitTorrent protocol'+b'\0\0\0\0\0\x10\0\0'+swarm.info_hash+b'-PY0001-123456789012')
                     send(b'\x05'+bits); send(b'\x01')
                     send(b'\x14\x00'+bencode({b'm':{b'ut_metadata':1},b'metadata_size':len(swarm.info),b'reqq':16}))
@@ -160,7 +164,8 @@ class Swarm:
                     handshake=recv_exact(s,68)
                     if handshake[28:48]!=swarm.info_hash: return
                     s.sendall(b'\x13BitTorrent protocol'+b'\0'*8+swarm.info_hash+b'-PY0002-123456789012')
-                    send(b'\x05'+bits); send(b'\x01')
+                    send(b'\x05'+bits)
+                    if self.server is swarm.staller: send(b'\x01')
                     threading.Thread(target=keep_alive,daemon=True).start()
                     s.settimeout(None)
                     while True:
@@ -173,7 +178,9 @@ class Swarm:
             allow_reuse_address=True; daemon_threads=True
         self.serving=[Server(('127.0.0.1',0),Peer) for _ in range(peers)]
         self.staller=Server(('127.0.0.1',0),Staller) if stalling_peer else None
-        peers=([self.staller] if self.staller else [])+self.serving
+        self.choked=[Server(('127.0.0.1',0),Staller) for _ in range(choked_peers)]
+        peers=([self.staller] if self.staller else [])+self.choked+self.serving
+        self.announced_peers = peers
         class Tracker(http.server.BaseHTTPRequestHandler):
             def log_message(self,*args): pass
             def do_GET(self):
@@ -183,7 +190,7 @@ class Swarm:
                     data=bencode({b'failure reason':b'Torrent not registered'})
                 else:
                     swarm.announced_left+=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get('left',[])
-                    compact=b''.join(socket.inet_aton('127.0.0.1')+struct.pack('!H',p.server_address[1]) for p in peers)
+                    compact=b''.join(socket.inet_aton('127.0.0.1')+struct.pack('!H',p.server_address[1]) for p in swarm.announced_peers)
                     data=bencode({b'interval':2,b'complete':len(peers),b'incomplete':0,b'peers':compact})
                 self.send_response(200); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
         # Set `unregistered` to make the tracker refuse the torrent; `announced_left` is what clients said they have left.
@@ -192,7 +199,7 @@ class Swarm:
         self.tracker_url=f'http://127.0.0.1:{self.tracker.server_address[1]}/announce'
         self.torrent=bencode({b'announce':self.tracker_url.encode(),b'info':bdecode(self.info)[0]})
         self.servers=peers+[self.tracker]
-        for server in self.servers: threading.Thread(target=server.serve_forever,daemon=True).start()
+        for server in self.servers: threading.Thread(target=server.serve_forever,args=(.1,),daemon=True).start()
 
     def close(self):
         for s in self.servers: s.shutdown(); s.server_close()

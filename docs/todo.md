@@ -28,7 +28,7 @@ Nothing here is committed to; it's a list of things noticed so far. Rough priori
 - [ ] A seek doesn't retry peers that are waiting out their reconnect backoff (10 s, then a minute, then six) after a real disconnect
 - [ ] A peer that keeps us choked is dropped after 15 s and then backs off for longer each time, so a busy seeder's next free upload slot is mostly missed (on the router one such peer was connected four times for 32 KiB). While no other peer waits for its place among the 20, staying connected costs nothing
 - [ ] A peer nothing is asked of keeps an upload slot at its end until it closes the connection (60 s with qBittorrent). Telling it we're not interested after a while would free the slot, and qBittorrent's engine then keeps the connection for ten minutes at least (longer while it has connections to spare), so coming back would take one message instead of a new connection
-- [ ] A peer that chokes us with requests outstanding has dropped them, but they stay counted as owed until the 15 s read timeout drops the peer
+- [ ] A peer that chokes us with requests outstanding can still delay a takeover by 5 s. Consider releasing the requests earlier on Choke
 
 ## Security
 
@@ -39,6 +39,8 @@ Nothing here is committed to; it's a list of things noticed so far. Rough priori
 
 ## App and UI
 
+- [ ] Offer a way to forget the last torrent after the idle timer releases it. The API accepts Stop, but the window hides Stop while idle.
+- [ ] Limit the Mac file picker's read to 2 MiB plus one byte. It checks the size only after loading the whole file.
 - [ ] While a magnet link loads, show what its tracker answered (`lookup.tracker_error` in `/api/status`), not only after it gave up
 - [ ] An optional password for home network access (**Allow other devices**). Lampa supports TorrServer's login and password, and it would also keep web pages open on other devices away from the TV address
 - [ ] Cancel while a magnet link added in the window is resolving. Lampa's adds resolve in the background and Stop cancels them, but the window's own add holds the add/stop lock for up to 85 s, so Stop can't interrupt it
@@ -50,7 +52,6 @@ Nothing here is committed to; it's a list of things noticed so far. Rough priori
 - [ ] Play is a link, which Tab skips in WKWebView (`tabFocusesLinks` is off); the license and peer lists can't be scrolled by keyboard; focus falls back to the page when Add or Stop hides the focused control
 - [ ] Some light-theme colors are under 4.5:1 contrast (the banner, muted labels and hints), and the switch's off state is hard to see
 - [ ] Stop shows "Adding torrent…" while the add/stop lock is held; report adding and stopping separately
-- [ ] While a player is paused the window can show 0 peers, once they have closed their idle connections. They come back with the next piece; say so, or show how many are set aside (Lampa's `total_peers` counts them)
 - [ ] ⌘O or a drop while an add runs gets a raw 409 that stays in the banner; dropping a file that isn't a .torrent gives confusing errors
 - [ ] The "server stopped" alert shows raw, colored log text, and failed requests show "Load failed"
 - [ ] The error banner and network messages are rewritten on every poll, which screen readers may repeat

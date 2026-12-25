@@ -44,6 +44,7 @@ The engine's own unit tests, in `vendor/rqbit`, aren't part of `cargo test`. The
 
 ```sh
 sh scripts/cargo.sh test --locked --manifest-path vendor/rqbit/Cargo.toml -p librqbit --no-default-features --features rust-tls,disable-upload --lib --target-dir target/rqbit-tests
+sh scripts/cargo.sh test --locked --manifest-path vendor/rqbit/Cargo.toml -p librqbit-core --no-default-features --features sha1-ring --lib --target-dir target/rqbit-tests
 ```
 
 When the engine's manifests change, update its lockfile with the same command without `--locked`, check that the change to `vendor/rqbit/Cargo.lock` is only what the manifests ask for, and commit it.
@@ -57,6 +58,8 @@ python3 tests/e2e.py --cache-mib 6 --size-mib 64 --stalling-peer --report test-r
 python3 tests/e2e.py --cache-mib 16 --size-mib 48 --peers 12 --peer-mbps 10 --report test-results/many-peers.json
 python3 tests/e2e.py --cache-mib 96 --size-mib 256 --rate-mbps 80 --report test-results/router-profile.json
 python3 tests/pause.py
+# Also try a held Lampa range past the router's five-minute idle interval.
+python3 tests/pause.py --idle-seconds 300 --pause 310 --idle-kick 60
 python3 tests/lampa.py
 python3 tests/network.py
 python3 tests/smoke.py
@@ -83,6 +86,8 @@ The local peer speaks the real BitTorrent protocol and never contacts public swa
 - A second peer that unchokes the engine and then answers nothing, as a peer that chokes it mid-piece does: the other peer takes over its pieces, and no read waits 15 s or more
 - A paused player with a full cache, so peers have nothing to send for longer than the 15 s read timeout: they stay connected, and the next seek starts at once. The test peers drop a connection that stays silent for 12 s, as real ones do after a few minutes, so this also checks the engine's keep-alives
 - A long pause with peers that close a connection that asks for nothing, as qBittorrent does after 60 s (the test peers after 3 s): nothing connects to them again while the player is paused; playing on gets its data within seconds, from as many peers as it takes; and a seek after a second pause starts at once, with every peer back. Then the end of a file, where one peer takes a piece and sends nothing while the others have closed their connections: one of them comes back for it (`tests/pause.py`)
+- Run with one slot taken by a silent peer, then with all 20 slots taken by peers withholding upload slots. The test checks that pausing never causes a rotation, the original serving peer gets in ahead of an untried address, and 16 MiB arrive in the same response. It checks standby counts, verified data ahead, the player's wait state, and recovery events.
+- The same test exercises a peer that sends Choke just before closing, a first block delayed 6 s across a 15 s read deadline without another peer to take over, and a new Lampa range after an idle release. The last case loads a magnet, closes the player and verifies that the cache is gone. It then delays metadata beyond the simulated TV's 10 s timeout and reads 16 MiB through a 6 MiB cache. Stop after a second idle release must forget the torrent. The test shortens the idle interval to 10 s for these cases.
 - Twelve peers limited to 10 Mbps each: they all send at once, faster than four could
 - One torrent at a time, invalid ranges, and HEAD requests that download nothing
 - Stop during a slow HTTP response, cache teardown, and no files written by the server

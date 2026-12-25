@@ -30,7 +30,8 @@ def main():
     last = None  # (when, cpu_seconds) of the reading before
     memory, peak, loads, speeds, version = [], 0, [], [], None
 
-    print(f'{"time":8}  {"state":9}  {"Mbps":>6}  {"peers":>5}  {"cache MiB":>9}  {"memory MiB":>10}  {"CPU %":>6}', flush=True)
+    print(f'{"time":8}  {"state":9}  {"Mbps":>6}  {"peers":>5}  {"standby":>7}  {"ahead MiB":>9}  '
+          f'{"est s":>5}  {"rotated":>7}  {"cache MiB":>9}  {"memory MiB":>10}  {"CPU %":>6}', flush=True)
     try:
         while not args.minutes or time.monotonic() - started < args.minutes * 60:
             asked = time.monotonic()
@@ -49,6 +50,19 @@ def main():
                 playing = bool(torrent and torrent.get('active_readers'))
                 state = ('playing' if playing else 'loaded' if torrent
                          else 'resolving' if status.get('resolving') else 'idle')
+                # Older servers have no playback details. A dash means
+                # unavailable, while zero means a real gap in verified data.
+                playback = (torrent or {}).get('playback') or {}
+                if playback.get('state') == 'waiting_for_data':
+                    state = 'buffering'
+                elif playback.get('state') == 'waiting_for_player':
+                    state = 'player'
+                elif torrent and torrent.get('stat') == 2:
+                    state = 'preload'
+                standby = (torrent or {}).get('standby_peers', '-')
+                rotations = (torrent or {}).get('recovery', {}).get('rotations', '-')
+                ready = format(playback['ready_bytes'] / MIB, '.1f') if playback else '-'
+                seconds = playback.get('estimated_seconds')
                 resident = (status.get('resident_bytes') or 0) / MIB
                 memory.append(resident)
                 peak = max(peak, (status.get('peak_resident_bytes') or 0) / MIB)
@@ -64,6 +78,7 @@ def main():
                         loads.append(load)
                 print(f'{clock}  {state:9}  {"-" if mbps is None else format(mbps, ".1f"):>6}  '
                       f'{torrent["active_peers"] if torrent else "-":>5}  '
+                      f'{standby:>7}  {ready:>9}  {"-" if seconds is None else seconds:>5}  {rotations:>7}  '
                       f'{status["cache"]["reserved_bytes"] / MIB:9.0f}  {resident:10.1f}  '
                       f'{"-" if load is None else format(load, ".1f"):>6}', flush=True)
             time.sleep(max(0, args.every - (time.monotonic() - asked)))

@@ -66,6 +66,8 @@ jobs:
       # The vendored engine's own unit tests, with its lockfile and the features the app uses.
       - run: cargo test --locked -p librqbit --no-default-features --features rust-tls,disable-upload --lib
         working-directory: vendor/rqbit
+      - run: cargo test --locked -p librqbit-core --no-default-features --features sha1-ring --lib
+        working-directory: vendor/rqbit
       - run: cargo build --locked
       - run: python3 tests/e2e.py --binary target/debug/torrstream-lite --size-mib 32 --corrupt-first
       # Adds a peer that stops answering, like one that chokes the engine mid-piece.

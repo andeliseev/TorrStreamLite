@@ -10,7 +10,6 @@ let current = null,
   resolving = false,
   lookup = null,
   statusBusy = false,
-  playing = null,
   dismissedError = "";
 let networkBusy = false,
   networkReadBusy = false,
@@ -203,7 +202,6 @@ $("stop").onclick = async () => {
   try {
     await api("/api/torrents", { method: "DELETE" });
     banner("");
-    playing = null;
     await refresh();
   } catch (e) {
     banner(e.message);
@@ -417,7 +415,7 @@ function streamUrl(torrent, file) {
 function markPlaying() {
   for (const row of $("files").children) {
     row.querySelector(".tag").hidden =
-      Number(row.dataset.id) !== playing || !current?.active_readers;
+      Number(row.dataset.id) !== current?.playback?.file;
   }
 }
 function showTorrent(torrent) {
@@ -512,10 +510,6 @@ function renderFiles(torrent, files) {
       play.title = desktopApp ? "Open in VLC or IINA" : "Open in VLC";
       play.setAttribute("aria-label", "Play " + file.path);
       play.innerHTML = ICONS.play + '<span class="label">Play</span>';
-      play.addEventListener("click", () => {
-        playing = file.id;
-        markPlaying();
-      });
       row.append(play);
     } else row.append(document.createElement("span"));
     rows.append(row);
@@ -525,6 +519,34 @@ function renderFiles(torrent, files) {
 function setState(kind, text) {
   if ($("state").dataset.kind !== kind) $("state").dataset.kind = kind;
   if ($("state-text").textContent !== text) $("state-text").textContent = text;
+}
+function showPlayback(playback) {
+  $("ahead").hidden = $("buffer-info").hidden = !playback;
+  if (!playback) return;
+  const seconds = playback.estimated_seconds;
+  const estimate = seconds == null ? "" : " · ≈" + seconds + " s";
+  const ready = size(playback.ready_bytes) + " ahead" + estimate;
+  $("ahead").textContent = ready;
+  $("buffer-ready").textContent = ready;
+}
+
+function showEvents(events) {
+  $("history").hidden = !events.length;
+  const rows = document.createDocumentFragment();
+  for (const event of events) {
+    const row = document.createElement("li");
+    const age = document.createElement("span");
+    const s = event.age_seconds;
+    age.textContent =
+      s < 60
+        ? s + "s ago"
+        : s < 3600
+          ? Math.floor(s / 60) + "m ago"
+          : Math.floor(s / 3600) + "h ago";
+    row.append(age, document.createTextNode(event.message));
+    rows.append(row);
+  }
+  $("events").replaceChildren(rows);
 }
 async function refresh() {
   if (statusBusy || document.hidden) return;
@@ -538,11 +560,19 @@ async function refresh() {
     $("speed").innerHTML = speed;
     $("peer-total").innerHTML = speed;
     const count = t?.active_peers || 0;
+    const standby = t?.standby_peers || 0;
     $("peers").textContent = !t
       ? "No torrent"
-      : count
+      : count || standby
         ? count + (count === 1 ? " peer" : " peers")
         : "Looking for peers";
+    if (standby) {
+      const note = document.createElement("span");
+      note.id = "standby";
+      note.textContent = standby + " on standby";
+      $("peers").append(note);
+    }
+    showPlayback(t?.playback);
     $("cache").innerHTML =
       mib(s.cache.reserved_bytes) +
       " <small>/ " +
@@ -566,12 +596,16 @@ async function refresh() {
     if (loading || resolving) setState("busy", "Adding torrent…");
     else if (!t) setState("idle", "Idle");
     else if (error) setState("error", "Torrent error");
-    else if (t.stat === 2) setState("busy", "Buffering…");
-    else if (t.active_readers) setState("ok", "Streaming");
+    else if (t.stat === 2 || t.playback?.state === "waiting_for_data")
+      setState("busy", "Buffering…");
+    else if (t.playback?.state === "waiting_for_player")
+      setState("ready", "Waiting for player");
+    else if (t.playback) setState("ok", "Streaming");
     else setState("ready", "Ready to play");
     if (error && error !== dismissedError) banner(error);
   } catch (e) {
     setState("error", "Server unavailable");
+    showPlayback(null);
     if (dialog === "peers") {
       peerRates.reset();
       message("peer-error", "Server unavailable");
@@ -592,6 +626,7 @@ function stopPeerUpdates() {
 }
 function startPeerUpdates() {
   stopPeerUpdates();
+  showEvents([]);
   $("peer-rows").replaceChildren();
   $("peer-table").hidden = true;
   $("peer-empty").textContent = "Loading peers…";
@@ -606,10 +641,13 @@ async function readPeers(run) {
     const sample = await api("/api/peers", { signal: controller.signal });
     if (run !== peerRun || dialog !== "peers") return;
     const peers = peerRates.sample(sample);
+    showEvents(sample.events || []);
     $("peer-summary").textContent =
       peers.length +
       (peers.length === 1 ? " peer" : " peers") +
-      " connected · limit " +
+      " connected · " +
+      (current?.standby_peers || 0) +
+      " on standby · limit " +
       sample.peer_limit;
     const rows = document.createDocumentFragment();
     for (const peer of peers) {
@@ -678,6 +716,7 @@ function closeDialog() {
   $("app").inert = false;
   $("app").removeAttribute("aria-hidden");
   $("peers-button").setAttribute("aria-expanded", "false");
+  showEvents([]);
   $("peer-rows").replaceChildren();
   returnFocus?.focus();
 }

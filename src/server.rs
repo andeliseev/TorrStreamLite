@@ -1,4 +1,8 @@
-use crate::{Config, cache::RamFactory};
+use crate::{
+    Config,
+    cache::RamFactory,
+    playback::{History, Playback},
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -51,17 +55,35 @@ pub struct AppState {
     pub started: Instant,
     pub client: reqwest::Client,
     pub tv: Mutex<crate::network::TvAccess>,
-    /// The hash and link of the torrent the idle timer or Lampa's "drop" released, in memory
-    /// only, so Lampa can play it again by its hash. Stop, "rem" and the next torrent clear it.
-    pub resume: parking_lot::Mutex<Option<(String, String)>>,
+    pub resume: parking_lot::Mutex<Option<Resume>>,
+}
+/// One torrent, RAM only. A drop keeps the original link and generic events. After an idle
+/// release a player may still be paused, so keep its resolved metadata too.
+/// Never hold a torrent handle here: that would retain the video cache.
+pub struct Resume {
+    hash: String,
+    link: Option<String>,
+    metadata: Option<Bytes>,
+    history: History,
+}
+impl Resume {
+    fn link_only(hash: String, link: String) -> Self {
+        Self {
+            hash,
+            link: Some(link),
+            metadata: None,
+            history: Default::default(),
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Active {
     handle: Arc<ManagedTorrent>,
+    playback: Arc<parking_lot::Mutex<Playback>>,
     pub cancel: CancellationToken,
     readers: Arc<Semaphore>,
     max_readers: usize,
-    touched: Arc<AtomicU64>,
+    idle_since: Arc<parking_lot::Mutex<Instant>>,
     title: String,
     poster: String,
     category: String,
@@ -71,6 +93,18 @@ pub struct Active {
     preload: Arc<parking_lot::Mutex<Option<Arc<Preload>>>>,
     /// The link it was added with; none for a .torrent file.
     link: Option<String>,
+}
+
+/// A paused player can spend hours waiting to read from the socket. Start
+/// the idle countdown when its request ends, even if it closed mid-stream.
+struct Reader {
+    idle_since: Arc<parking_lot::Mutex<Instant>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+impl Drop for Reader {
+    fn drop(&mut self) {
+        *self.idle_since.lock() = Instant::now();
+    }
 }
 pub struct Pending {
     hash: String,
@@ -510,10 +544,19 @@ fn pending_json(p: &Pending) -> Value {
 /// torrent from `/api/files`.
 fn status_json(a: &Active) -> Value {
     let p = progress(a);
+    let peers = p.stats.live.as_ref().map(|s| &s.snapshot.peer_stats);
+    let (promotions, rotations, lookups) = a
+        .handle
+        .live()
+        .map_or((0, 0, 0), |l| l.playback_recovery_counts());
     json!({"title":a.title, "hash":a.handle.info_hash().as_string(),
         "file_count":a.handle.with_metadata(|m| m.file_infos.len()).unwrap_or(0),
         "torrent_size":p.torrent_size, "download_speed":p.speed,
-        "active_peers":p.stats.live.as_ref().map_or(0, |s| s.snapshot.peer_stats.live),
+        "active_peers":peers.map_or(0, |p| p.live),
+        "standby_peers":peers.map_or(0, |p| p.not_needed),
+        "playback":a.playback.lock().snapshot(&a.handle),
+        "recovery":{"promotions":promotions,"rotations":rotations,"lookups":lookups,
+            "takeovers":peers.map_or(0, |p| p.steals)},
         "stat":p.stat, "error":p.stats.error, "preload_error":p.preload_error,
         "active_readers":active_readers(a)})
 }
@@ -638,6 +681,15 @@ fn says_unregistered(reason: &str) -> bool {
 }
 async fn peer_details(State(state): State<Arc<AppState>>) -> Response {
     let active = state.active.lock().await.clone();
+    let events = match &active {
+        Some(a) => a.playback.lock().history.events(),
+        None => state
+            .resume
+            .lock()
+            .as_ref()
+            .map(|r| r.history.events())
+            .unwrap_or_default(),
+    };
     let session = active
         .as_ref()
         .map(|a| format!("{}:{}", a.handle.info_hash().as_string(), a.handle.id()));
@@ -666,7 +718,7 @@ async fn peer_details(State(state): State<Arc<AppState>>) -> Response {
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "session":session, "sampled_at_ms":state.started.elapsed().as_millis(),
-            "peer_limit":state.config.peers, "peers":peers
+            "peer_limit":state.config.peers, "peers":peers, "events":events
         })),
     )
         .into_response()
@@ -713,11 +765,15 @@ struct AddRequest {
 /// Lampa plays a torrent by its info hash. A hash that matches the torrent released by the
 /// idle timer or Lampa's "drop" brings back the link it was added with; another hash becomes
 /// a magnet link that DHT can resolve.
-fn resume_link(remembered: &Option<(String, String)>, link: &str) -> String {
+fn resume_link(remembered: &Option<Resume>, link: &str) -> String {
     if link.len() == 40 && link.bytes().all(|b| b.is_ascii_hexdigit()) {
         let hash = link.to_ascii_lowercase();
         return match remembered {
-            Some((released, original)) if *released == hash => original.clone(),
+            Some(Resume {
+                hash: released,
+                link: Some(original),
+                ..
+            }) if *released == hash => original.clone(),
             _ => format!("magnet:?xt=urn:btih:{hash}"),
         };
     }
@@ -750,12 +806,25 @@ async fn input_from_link(state: &AppState, link: &str) -> Result<AddTorrent<'sta
     }
     Ok(AddTorrent::TorrentFileBytes(data.into()))
 }
-async fn add(state: &Arc<AppState>, req: AddRequest, bytes: Option<Bytes>) -> ApiResult<Value> {
-    let _op = state.operation.try_lock().map_err(|_| busy())?;
+async fn add(state: &Arc<AppState>, req: AddRequest, bytes: Option<Bytes>) -> ApiResult<Active> {
+    // Two ranges can race to restart the same idle torrent. Let the first
+    // install its handle, then reuse it. Unrelated adds still fail fast.
+    let restoring = state
+        .resume
+        .lock()
+        .as_ref()
+        .is_some_and(|r| r.metadata.is_some() && r.hash.eq_ignore_ascii_case(&req.link));
+    let _op = if restoring {
+        tokio::time::timeout(Duration::from_secs(2), state.operation.lock())
+            .await
+            .map_err(|_| busy())?
+    } else {
+        state.operation.try_lock().map_err(|_| busy())?
+    };
     if let Some(a) = state.active.lock().await.as_ref() {
         let hash = a.handle.info_hash().as_string();
         if link_matches(&req.link, &hash) {
-            return Ok(active_json(a));
+            return Ok(a.clone());
         }
         return Err(conflict(
             "Stop the current torrent before adding another; the RAM budget is shared",
@@ -766,12 +835,22 @@ async fn add(state: &Arc<AppState>, req: AddRequest, bytes: Option<Bytes>) -> Ap
             "Previous torrent is still releasing memory; retry shortly",
         ));
     }
-    let link = bytes
-        .is_none()
-        .then(|| resume_link(&state.resume.lock(), &req.link));
-    let input = match (bytes, &link) {
-        (Some(b), _) => AddTorrent::TorrentFileBytes(b),
-        (None, link) => input_from_link(state, link.as_deref().unwrap_or_default()).await?,
+    // For a range after an idle release the TV has only seconds. Repeating a
+    // magnet lookup can take 85 s, and a .torrent URL may have expired.
+    let restored = state
+        .resume
+        .lock()
+        .as_ref()
+        .filter(|r| r.hash.eq_ignore_ascii_case(&req.link))
+        .and_then(|r| Some((r.metadata.clone()?, r.link.clone())));
+    let (input, link) = if let Some(b) = bytes {
+        (AddTorrent::TorrentFileBytes(b), None)
+    } else if let Some((metadata, link)) = restored {
+        tracing::debug!("Resuming playback from idle torrent metadata");
+        (AddTorrent::TorrentFileBytes(metadata), link)
+    } else {
+        let link = resume_link(&state.resume.lock(), &req.link);
+        (input_from_link(state, &link).await?, Some(link))
     };
     let active = start_torrent(state, input, link, req).await?;
     Ok(load(state, active).await)
@@ -787,7 +866,7 @@ async fn add_from_lampa(state: &Arc<AppState>, req: AddRequest) -> ApiResult<Val
     }
     // Read the link before letting go of the torrent that's loaded.
     let input = input_from_link(state, &link).await?;
-    let op = lock_cancelling(state, true).await?;
+    let op = lock_cancelling(state, true, None).await?;
     release(state, true).await?;
     if state.factory.is_occupied() {
         return Err(conflict(
@@ -797,7 +876,7 @@ async fn add_from_lampa(state: &Arc<AppState>, req: AddRequest) -> ApiResult<Val
     let Some(hash) = magnet_hash(&link) else {
         // A .torrent file comes with its details.
         let active = start_torrent(state, input, Some(link), req).await?;
-        return Ok(load(state, active).await);
+        return Ok(active_json(&load(state, active).await));
     };
     let cancel = CancellationToken::new();
     let pending = Pending {
@@ -913,6 +992,7 @@ async fn start_torrent(
     }
     let max_readers = state.factory.snapshot().slots.saturating_sub(1).clamp(1, 4);
     Ok(Active {
+        playback: Default::default(),
         title: if req.title.is_empty() {
             handle.name().unwrap_or_else(|| "Torrent".into())
         } else {
@@ -922,7 +1002,7 @@ async fn start_torrent(
         cancel: CancellationToken::new(),
         readers: Arc::new(Semaphore::new(max_readers)),
         max_readers,
-        touched: Arc::new(AtomicU64::new(now())),
+        idle_since: Arc::new(parking_lot::Mutex::new(Instant::now())),
         poster: req.poster,
         category: req.category,
         data: req.data,
@@ -933,11 +1013,21 @@ async fn start_torrent(
     })
 }
 /// Makes it the loaded torrent, and forgets the one kept for Lampa to play again.
-async fn load(state: &AppState, active: Active) -> Value {
-    let value = active_json(&active);
-    *state.resume.lock() = None;
-    *state.active.lock().await = Some(active);
-    value
+async fn load(state: &AppState, active: Active) -> Active {
+    let mut slot = state.active.lock().await;
+    if let Some(r) = state.resume.lock().take()
+        && r.hash == active.handle.info_hash().as_string()
+    {
+        let mut p = active.playback.lock();
+        p.history = r.history;
+        p.history.push(if r.metadata.is_some() {
+            "Torrent reopened after idle release"
+        } else {
+            "Torrent reopened"
+        });
+    }
+    *slot = Some(active.clone());
+    active
 }
 /// Deletes what the engine holds after an add failed or was cancelled. The caller holds
 /// the add/stop lock and no torrent is loaded, so nothing else is in the engine.
@@ -953,22 +1043,35 @@ async fn add_json(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddRequest>,
 ) -> ApiResult<Json<Value>> {
-    Ok(Json(add(&state, req, None).await?))
+    Ok(Json(active_json(&add(&state, req, None).await?)))
 }
 async fn add_file(State(state): State<Arc<AppState>>, bytes: Bytes) -> ApiResult<Json<Value>> {
-    Ok(Json(add(&state, AddRequest::default(), Some(bytes)).await?))
+    let a = add(&state, AddRequest::default(), Some(bytes)).await?;
+    Ok(Json(active_json(&a)))
 }
 /// Releases the loaded torrent, or cancels the one Lampa added that's still resolving.
-/// `resume`: keep the torrent's link so Lampa can play it again by its hash (the idle
-/// release and Lampa's "drop"), rather than forget it (Stop and "rem").
-async fn stop(state: &AppState, resume: bool) -> ApiResult<()> {
-    let _op = lock_cancelling(state, resume).await?;
+/// Lampa's "drop" keeps the link. Stop and "rem" forget it, even after an idle release.
+async fn stop(state: &AppState, resume: bool, hash: Option<&str>) -> ApiResult<()> {
+    let _op = lock_cancelling(state, resume, hash).await?;
     release(state, resume).await
 }
 /// Takes the add/stop lock. A torrent Lampa added that's still resolving is cancelled, and
 /// its task lets go of the lock as soon as it sees that.
-async fn lock_cancelling(state: &AppState, resume: bool) -> ApiResult<OwnedMutexGuard<()>> {
-    let pending = state.pending.lock().take();
+async fn lock_cancelling(
+    state: &AppState,
+    resume: bool,
+    hash: Option<&str>,
+) -> ApiResult<OwnedMutexGuard<()>> {
+    let missing = || ApiError(StatusCode::NOT_FOUND, "Torrent not found".into());
+    let pending = {
+        let mut pending = state.pending.lock();
+        if let (Some(p), Some(hash)) = (pending.as_ref(), hash)
+            && p.hash != hash
+        {
+            return Err(missing());
+        }
+        pending.take()
+    };
     let op = match &pending {
         Some(p) => {
             p.cancel.cancel();
@@ -986,44 +1089,73 @@ async fn lock_cancelling(state: &AppState, resume: bool) -> ApiResult<OwnedMutex
             .map_err(|_| busy())?,
     };
     if let Some(p) = pending {
-        *state.resume.lock() = resume.then_some((p.hash, p.link));
+        *state.resume.lock() = resume.then(|| Resume::link_only(p.hash, p.link));
+    } else if let Some(hash) = hash {
+        // Check under the operation lock. A late drop for another torrent
+        // must never stop the one that replaced it.
+        if let Some(active) = state.active.lock().await.as_ref() {
+            ensure_hash(active, hash)?;
+        } else if !state.resume.lock().as_ref().is_some_and(|r| r.hash == hash) {
+            return Err(missing());
+        }
     }
     Ok(op)
 }
 /// Releases the loaded torrent. The caller holds the add/stop lock.
 async fn release(state: &AppState, resume: bool) -> ApiResult<()> {
-    if let Some(active) = state.active.lock().await.take() {
+    if !resume {
+        *state.resume.lock() = None;
+    } else if let Some(r) = state.resume.lock().as_mut() {
+        r.metadata = None;
+        r.history.push("Torrent dropped");
+    }
+    let mut slot = state.active.lock().await;
+    if let Some(active) = slot.take() {
         let hash = active.handle.info_hash().as_string();
-        *state.resume.lock() = active
-            .link
-            .clone()
-            .filter(|_| resume)
-            .map(|link| (hash, link));
-        active.cancel.cancel();
-        state
-            .session
-            .delete(active.handle.id().into(), false)
-            .await?;
-        drop(active);
-        for _ in 0..30 {
-            if !state.factory.is_occupied() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        *state.resume.lock() = active.link.clone().filter(|_| resume).map(|link| {
+            let mut saved = Resume::link_only(hash, link);
+            saved.history = active.playback.lock().history.clone();
+            saved.history.push("Torrent dropped");
+            saved
+        });
+        unload(state, active).await?;
+    }
+    Ok(())
+}
+
+async fn unload(state: &AppState, active: Active) -> ApiResult<()> {
+    active.cancel.cancel();
+    state
+        .session
+        .delete(active.handle.id().into(), false)
+        .await?;
+    drop(active);
+    for _ in 0..30 {
+        if !state.factory.is_occupied() {
+            break;
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     Ok(())
 }
 async fn remove_active(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
-    stop(&state, false).await?;
+    stop(&state, false, None).await?;
     Ok(Json(json!({"ok":true})))
 }
 pub async fn idle_watchdog(weak: Weak<AppState>) {
     loop {
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let Some(state) = weak.upgrade() else {
             return;
         };
+        if let Some(a) = state.active.lock().await.as_ref()
+            && let Some(live) = a.handle.live()
+        {
+            a.playback.lock().observe(
+                live.stats_snapshot().peer_stats.live > 0,
+                live.playback_recovery_counts(),
+            );
+        }
         if state.config.idle_seconds == 0 {
             continue;
         }
@@ -1032,13 +1164,31 @@ pub async fn idle_watchdog(weak: Weak<AppState>) {
         let Ok(_op) = state.operation.try_lock() else {
             continue;
         };
-        let idle = state.active.lock().await.as_ref().is_some_and(|a| {
+        let mut slot = state.active.lock().await;
+        if let Some(active) = slot.take_if(|a| {
             a.readers.available_permits() == a.max_readers
-                && now().saturating_sub(a.touched.load(Ordering::Relaxed))
-                    >= state.config.idle_seconds
-        });
-        if idle {
-            let _ = release(&state, true).await;
+                && a.idle_since.lock().elapsed().as_secs() >= state.config.idle_seconds
+        }) {
+            let metadata = active
+                .handle
+                .with_metadata(|m| m.torrent_bytes.clone())
+                .ok()
+                .filter(|bytes| bytes.len() <= MAX_METADATA);
+            tracing::debug!(
+                metadata_bytes = metadata.as_ref().map_or(0, Bytes::len),
+                "Releasing an idle torrent's video cache"
+            );
+            *state.resume.lock() = Some(Resume {
+                hash: active.handle.info_hash().as_string(),
+                link: active.link.clone(),
+                metadata,
+                history: {
+                    let mut history = active.playback.lock().history.clone();
+                    history.push("Idle video cache released");
+                    history
+                },
+            });
+            let _ = unload(&state, active).await;
         }
     }
 }
@@ -1171,8 +1321,13 @@ async fn stream_file(
             "Too many players are reading at once for this cache size. Close one, or choose a bigger cache.".into(),
         )
     })?;
-    active.touched.store(now(), Ordering::Relaxed);
+    let permit = Reader {
+        idle_since: active.idle_since.clone(),
+        _permit: permit,
+    };
     let mut reader = active.handle.clone().stream_from(file, range.start).await?;
+    let playback = active.playback.clone();
+    playback.lock().open(id, file, range.start, range.len);
     // One queued chunk bounds HTTP buffering. The producer observes cancellation
     // even when a slow player stops polling the response body.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
@@ -1185,24 +1340,36 @@ async fn stream_file(
             while remaining > 0 {
                 let mut buffer = vec![0u8; IO_CHUNK.min(remaining as usize)];
                 let read = tokio::select! {
-                    _ = active.cancel.cancelled() => return Ok("the torrent was stopped"),
-                    _ = tx.closed() => return Ok("the player closed the connection"),
+                    _ = active.cancel.cancelled() => return Ok("Torrent stopped"),
+                    _ = tx.closed() => return Ok("Player closed the connection"),
                     // The player decides how long to wait for a slow torrent. Ending the
                     // response sends TV apps back to their menu, so give up only when the
                     // torrent sent nothing for as long as an idle one is kept.
                     r = tokio::time::timeout(Duration::from_secs(300),reader.read(&mut buffer)) => r.map_err(|_|std::io::Error::new(std::io::ErrorKind::TimedOut,"No torrent data for 5 minutes"))??,
                 };
                 if read==0 { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"Torrent stream ended early")); }
-                buffer.truncate(read); remaining-=read as u64; active.touched.store(now(),Ordering::Relaxed);
+                buffer.truncate(read); remaining-=read as u64;
+                playback.lock().advance(id, read);
                 tokio::select! {
-                    _ = active.cancel.cancelled() => return Ok("the torrent was stopped"),
-                    sent = tx.send(Ok(Bytes::from(buffer))) => if sent.is_err() { return Ok("the player closed the connection"); },
+                    _ = active.cancel.cancelled() => return Ok("Torrent stopped"),
+                    sent = tx.send(Ok(Bytes::from(buffer))) => if sent.is_err() { return Ok("Player closed the connection"); },
                 }
+                playback.lock().advance(id, 0);
                 first_bytes.get_or_insert_with(|| started.elapsed().as_millis() as u64);
                 handed_over += read as u64;
             }
-            Ok("all of it was sent")
+            Ok("Range completed")
         }.await;
+        playback.lock().close(
+            id,
+            match &result {
+                Ok(reason) => reason,
+                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                    "No video data for five minutes"
+                }
+                Err(_) => "Server could not read the video",
+            },
+        );
         drop(reader);
         tracing::debug!(
             id,
@@ -1259,16 +1426,7 @@ async fn compat_torrents(
                 .ok_or(ApiError(StatusCode::NOT_FOUND, "Torrent not found".into()))
         }
         "rem" | "drop" => {
-            let resolving = state
-                .pending
-                .lock()
-                .as_ref()
-                .is_some_and(|p| p.hash == req.hash);
-            if !resolving {
-                ensure_hash(&current(&state).await?, &req.hash)?;
-            }
-            // TorrServer keeps a dropped torrent and removes a "rem" one.
-            stop(&state, req.action == "drop").await?;
+            stop(&state, req.action == "drop", Some(&req.hash)).await?;
             Ok(Json(json!({})))
         }
         "set" => {
@@ -1426,7 +1584,10 @@ fn start_preload(active: &Active, index: usize, cache_bytes: usize) -> ApiResult
     });
     *slot = Some(preload.clone());
     let active = active.clone();
-    active.touched.store(now(), Ordering::Relaxed);
+    let permit = Reader {
+        idle_since: active.idle_since.clone(),
+        _permit: permit,
+    };
     tokio::spawn(async move {
         let _permit = permit;
         let result: Result<()> = tokio::select! {
@@ -1442,7 +1603,6 @@ fn start_preload(active: &Active, index: usize, cache_bytes: usize) -> ApiResult
                     ensure!(n > 0, "Torrent stream ended during preload");
                     loaded += n as u64;
                     preload.loaded.store(loaded, Ordering::Relaxed);
-                    active.touched.store(now(), Ordering::Relaxed);
                 }
                 Ok(())
             }) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("The torrent sent nothing to preload for 5 minutes"))),
@@ -1462,12 +1622,22 @@ async fn compat_stream(
     headers: HeaderMap,
 ) -> ApiResult<Response> {
     let link = q.get("link").context("Missing link")?;
-    let existing = state.active.lock().await.clone();
-    let matches = existing.as_ref().is_some_and(|a| {
-        let h = a.handle.info_hash().as_string();
-        link_matches(link, &h)
-    });
-    if !matches {
+    let existing = {
+        let slot = state.active.lock().await;
+        slot.as_ref()
+            .filter(|a| link_matches(link, &a.handle.info_hash().as_string()))
+            .map(|a| {
+                // Close the gap between selecting the torrent and claiming a
+                // reader. Status polls must still let the idle timer run.
+                if method == Method::GET && !q.contains_key("stat") && !q.contains_key("m3u") {
+                    *a.idle_since.lock() = Instant::now();
+                }
+                a.clone()
+            })
+    };
+    let active = if let Some(active) = existing {
+        active
+    } else {
         // An <img> or <video> tag on another site sends no Origin header. Loading a
         // stream URL that way must not make this computer join a new swarm.
         if cross_site(&headers) {
@@ -1484,9 +1654,8 @@ async fn compat_stream(
             },
             None,
         )
-        .await?;
-    }
-    let active = current(&state).await?;
+        .await?
+    };
     if q.contains_key("stat") {
         return Ok(Json(active_json(&active)).into_response());
     }
@@ -1718,7 +1887,10 @@ mod tests {
     #[test]
     fn a_released_torrent_comes_back_from_its_hash() {
         let hash = "0123456789abcdef0123456789abcdef01234567";
-        let remembered = Some((hash.to_owned(), "http://tracker/file.torrent".to_owned()));
+        let remembered = Some(Resume::link_only(
+            hash.to_owned(),
+            "http://tracker/file.torrent".to_owned(),
+        ));
         assert_eq!(
             resume_link(&remembered, &hash.to_ascii_uppercase()),
             "http://tracker/file.torrent"

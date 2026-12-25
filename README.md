@@ -53,7 +53,11 @@ If macOS asks whether TorrStream Lite may find devices on your local network, cl
 2. Click **Play** next to a file. It opens in VLC or IINA. For another player, click the copy button next to it and open that address in the player.
 3. When you're done, click **Stop & release RAM**. One torrent plays at a time, so stop it before you add the next one.
 
-**Download** in the sidebar shows the connected peers and their speeds. **Settings** (⌘,) has the home network port, the cache size, the appearance (System, Light or Dark), cache details and information about the app.
+**Download** in the sidebar shows connected peers, their speeds and how many peers are on standby. Open **Recent playback** there to see when the player stopped reading, the server waited for data or a peer was replaced.
+
+**Cache used** counts all reserved space. The amount **ahead** counts only verified video the server can send from the current position up to the first gap or the end of the request. The time estimate uses the player's recent reading speed. It disappears during long pauses and may differ from actual viewing time, especially when the TV fills its own buffer in bursts.
+
+**Settings** (⌘,) has the home network port, the cache size, the appearance (System, Light or Dark), cache details and information about the app.
 
 ## Watching on your TV
 
@@ -112,7 +116,7 @@ TorrStream Lite started as a streaming server small enough to run on a home rout
 - **More cache, if you like.** A bigger cache keeps more of the video around where you're watching: smoother playback on slow torrents and quicker seeks back. A change applies to the next torrent you add.
 - **Only what you watch.** The app downloads the part your player asks for and a little ahead of it, never the whole file. Seeking back further than the cache holds downloads that part again.
 - **Measured:** in our tests the whole server used about 110 MiB while streaming and about 15 MiB after Stop. The window and your video player use memory of their own. On a Keenetic router it used 112 MiB with a 4K film and 6 MiB before one was added.
-- **No disk at all:** no video files, no cache files, no history.
+- Video, cache and playback diagnostics stay in RAM.
 
 ## Privacy
 
@@ -120,7 +124,8 @@ TorrStream Lite runs on your computer, or on your router if you install it there
 
 - **Torrent traffic:** like any torrent app, it connects to the trackers and peers of the torrent you add, and to the DHT network that helps find peers. They see your IP address.
 - **Torrent URLs:** when you add a torrent by its URL, the app downloads the .torrent file from that address.
-- **Nothing is kept:** the video is released when you stop the torrent or quit. Watched positions from TV apps last only until the torrent is stopped. When nothing has played for five minutes, or a TV app drops the torrent, the app keeps only its link in memory, so the TV app can play it again; Stop, another torrent or quitting forgets it.
+- **Resuming after a pause.** While a player holds a stream open, the cache stays available. Five minutes after the last reader leaves, the app releases the video and watched positions. It keeps the last torrent's link and up to 2 MiB of metadata in RAM, including file names and tracker addresses, so the player can resume quickly. When a TV app drops a torrent, the link and recent playback events remain. Stop, removing the torrent, loading another or quitting clears it.
+- **Recent playback** keeps up to 32 short event descriptions and their times in memory, including across an idle release. The events contain no names, links, torrent hashes or peer addresses. They remain available after Lampa drops the torrent. Stopping, removing or replacing it clears them.
 - **Settings:** the Mac app saves only the home network switch and port, the cache size, the appearance, and the window's size and position.
 - **On a router:** the server saves nothing. Its start script hands what it prints to the router's system log, and a warning there can name a torrent's hash and the addresses of peers. It runs all the time, so it's part of the DHT network all the time, also with no torrent loaded.
 

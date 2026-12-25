@@ -55,11 +55,10 @@ pub trait PeerConnectionHandler {
     fn client_name_and_version(&self) -> &str {
         crate::client_name_and_version()
     }
-    /// True while a quiet peer is not a dead one, so the read timeout doesn't apply between
-    /// messages: we asked it for nothing, and a seeder with nothing to answer sends only a
-    /// keep-alive every couple of minutes.
-    fn may_stay_quiet(&self) -> bool {
-        false
+    /// How much longer to wait between messages if the peer didn't owe us
+    /// anything for all or part of the read timeout.
+    fn remaining_read_time(&self, _timeout: Duration) -> Option<Duration> {
+        None
     }
 }
 
@@ -484,7 +483,9 @@ impl<H: PeerConnectionHandler> PeerConnection<H> {
         let reader = async move {
             loop {
                 let message = read_buf
-                    .read_message_or_wait(&mut read, rwtimeout, || self.handler.may_stay_quiet())
+                    .read_message_or_wait(&mut read, rwtimeout, || {
+                        self.handler.remaining_read_time(rwtimeout)
+                    })
                     .await?;
                 trace!("received: {:?}", &message);
 

@@ -1,6 +1,7 @@
 mod cache;
 mod memory;
 mod network;
+mod playback;
 mod range;
 mod serve;
 mod server;

@@ -27,7 +27,8 @@ The status in the sidebar is a dot with a word:
 | --- | --- | --- |
 | Idle | gray | No torrent |
 | Adding torrent… | amber, pulsing | This page or another client is adding one |
-| Buffering… | amber, pulsing | A preload is running |
+| Buffering… | amber, pulsing | Preloading or waiting at least two seconds for video data |
+| Waiting for player | ready | The player has stopped accepting data for at least two seconds |
 | Streaming | green, with a ring | An HTTP reader is active |
 | Ready to play | green | A torrent is loaded |
 | Torrent error, Server unavailable | red | The engine reports an error, or the server doesn't answer |
@@ -40,9 +41,11 @@ A .torrent file dropped anywhere on the window is added, and so is a magnet link
 
 **Appearance** (Settings) is System, Light or Dark. It sets `data-theme` on `<html>`; the Mac app also stores it and sets the window's appearance, and browsers keep it in `localStorage`.
 
-## Peer speeds
+## Playback and peer speeds
 
-`/api/peers` returns only the connected peers, up to the peer limit. The page calculates speeds from the received-byte differences and the server's monotonic sample time. New peers, reconnections, counter resets, a different torrent and gaps longer than 10 s start a fresh baseline. The dialog polls every 1.5 s only while it's open and visible, cancels pending requests when it closes, and keeps two snapshots at most. The server adds no sampler and keeps no history.
+`/api/status` gives the sidebar connected and standby counts. The Playing badge follows the active HTTP file, including playback started by Lampa. Preloads and HEAD requests have no badge. Cache used shows reservations, while the line below it gives the verified bytes ahead of the current reader and an optional [time estimate](architecture.md#playback-diagnostics).
+
+`/api/peers` returns connected peers up to the peer limit, plus the 32 most recent playback events. **Download → Recent playback** shows each event with its age. The page calculates peer speeds from received-byte differences and the server's monotonic sample time. New peers, reconnections, counter resets, a different torrent and gaps longer than 10 s start a fresh baseline. The dialog polls every 1.5 s only while open and visible, cancels pending requests when it closes, and keeps two snapshots at most.
 
 ## The Mac window
 
