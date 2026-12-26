@@ -63,20 +63,22 @@ def recv_exact(sock, n):
     return bytes(out)
 
 class Swarm:
-    def __init__(self, size_mib, corrupt=False, source=None, stalling_peer=False, peers=1, peer_mbps=0, metadata_delay=0, idle_kick=0, choke_before_kick=False, choked_peers=0):
+    def __init__(self, size_mib, corrupt=False, source=None, stalling_peer=False, peers=1, peer_mbps=0, metadata_delay=0, idle_kick=0, choke_before_kick=False, choked_peers=0, piece_size=PIECE):
         self.source = Path(source) if source else None
         self.metadata_delay = metadata_delay  # seconds before each answer to a magnet link's metadata request
-        self.prefix = 0 if source else PIECE + 123
+        self.prefix = 0 if source else piece_size + 123
         self.movie_size = self.source.stat().st_size if source else size_mib * 1024 * 1024
         self.total = self.prefix + self.movie_size
-        self.hashes = b''.join(hashlib.sha1(self.data_at(p, min(PIECE,self.total-p))).digest() for p in range(0,self.total,PIECE))
+        self.hashes = b''.join(hashlib.sha1(self.data_at(p, min(piece_size,self.total-p))).digest() for p in range(0,self.total,piece_size))
         files = [{b'length':self.movie_size,b'path':[self.source.name.encode()]}] if source else [{b'length':self.prefix,b'path':[b'header.bin']},{b'length':self.movie_size,b'path':[b'movie.mkv']}]
-        self.info = bencode({b'name':b'RAM test', b'piece length':PIECE, b'pieces':self.hashes,
+        self.info = bencode({b'name':b'RAM test', b'piece length':piece_size, b'pieces':self.hashes,
             b'files':files})
         self.info_hash = hashlib.sha1(self.info).digest()
         self.corrupt = corrupt; self.corrupted = False; self.lock = threading.Lock()
         self.bytes_served = 0; self.stalled_requests = 0
         self.serving_ports = []
+        self.reject_handshakes = 0
+        self.stall_handshakes = 0
         # Seconds after which a peer closes a connection that's interested, unchoked and asks for
         # nothing, as qBittorrent's engine does after 60 (libtorrent's timed_out_no_request);
         # 0 for never. `connections` and `kicked` count what the serving peers accepted and closed.
@@ -114,6 +116,14 @@ class Swarm:
                     with swarm.lock:
                         swarm.connections+=1
                         swarm.serving_ports.append(self.server.server_address[1])
+                        if swarm.reject_handshakes:
+                            swarm.reject_handshakes -= 1
+                            return
+                        silent = swarm.stall_handshakes > 0
+                        if silent: swarm.stall_handshakes -= 1
+                    if silent:
+                        s.recv(1)  # accept TCP but never return the handshake
+                        return
                     s.sendall(b'\x13BitTorrent protocol'+b'\0\0\0\0\0\x10\0\0'+swarm.info_hash+b'-PY0001-123456789012')
                     send(b'\x05'+bits); send(b'\x01')
                     send(b'\x14\x00'+bencode({b'm':{b'ut_metadata':1},b'metadata_size':len(swarm.info),b'reqq':16}))
@@ -127,8 +137,8 @@ class Swarm:
                         if msg[0]==6:
                             asked=time.monotonic()
                             piece,off,length=struct.unpack('!III',msg[1:])
-                            if length>BLOCK or piece*PIECE+off+length>swarm.total: return
-                            data=swarm.data_at(piece*PIECE+off,length)
+                            if length>BLOCK or piece*piece_size+off+length>swarm.total: return
+                            data=swarm.data_at(piece*piece_size+off,length)
                             with swarm.lock:
                                 if swarm.corrupt and not swarm.corrupted:
                                     data=bytes([data[0]^255])+data[1:]; swarm.corrupted=True

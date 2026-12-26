@@ -1054,6 +1054,15 @@ impl TorrentStateLive {
         }
     }
 
+    /// A player resumed the same HTTP response after a long pause. Get
+    /// standby peers moving while the player still has cached bytes to
+    /// read, even if it hasn't crossed a piece boundary yet.
+    pub fn resume_playback(&self) {
+        if self.files.ram_cache_slots().is_some() {
+            self.reconnect_all_not_needed_peers();
+        }
+    }
+
     pub(crate) fn reconnect_all_not_needed_peers(&self) {
         let mut ready = Vec::new();
         for mut p in self.peers.states.iter_mut() {
@@ -1564,7 +1573,26 @@ impl PeerHandler {
             return Ok(());
         }
 
-        let backoff = pe.value_mut().stats.backoff.next();
+        // Even the first normal retry (10–20 s) can outlast the TV's
+        // buffer. A previously working address may reject the first
+        // handshake after a pause. Give it one early retry, never a loop.
+        // A protocol or verification failure consumes the chance too.
+        let quick_retry = self.state.files.ram_cache_slots().is_some()
+            && pe.value_mut().take_retry()
+            && (closed
+                || matches!(
+                    error,
+                    Error::TcpConnect(_)
+                        | Error::ReadHandshake(_)
+                        | Error::WriteHandshake(_)
+                        | Error::PeerDisconnectedReadingHandshake
+                        | Error::Timeout("connecting" | "waiting for initial bitfield")
+                ));
+        let backoff = if quick_retry {
+            Some(Duration::from_secs(1))
+        } else {
+            pe.value_mut().stats.backoff.next()
+        };
 
         // Prevent deadlocks.
         drop(pe);
@@ -1867,7 +1895,20 @@ impl PeerHandler {
     // The moment this ends, the peer is disconnected.
     async fn task_peer_chunk_requester(&self) -> crate::Result<()> {
         let handle = self.addr;
-        self.wait_for_bitfield().await;
+        // A TCP accept alone doesn't make a peer usable. A silent handshake
+        // can occupy a slot for longer than the TV waits for the next byte.
+        // In RAM mode include the handshake and initial availability in
+        // the connection budget. Piece replies keep their full read timeout.
+        if !self.incoming
+            && self.state.files.ram_cache_slots().is_some()
+            && let Some(limit) = self.state.shared.options.peer_connect_timeout
+        {
+            tokio::time::timeout(limit, self.wait_for_bitfield())
+                .await
+                .map_err(|_| Error::Timeout("waiting for initial bitfield"))?;
+        } else {
+            self.wait_for_bitfield().await;
+        }
 
         let mut update_interest = {
             let mut current = false;

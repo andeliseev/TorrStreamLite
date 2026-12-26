@@ -1,7 +1,7 @@
 use crate::{
     Config,
     cache::RamFactory,
-    playback::{History, Playback},
+    playback::{History, PLAYER_PAUSE, Playback},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -857,9 +857,13 @@ async fn add(state: &Arc<AppState>, req: AddRequest, bytes: Option<Bytes>) -> Ap
 }
 /// Lampa gives "add" 30 s, then asks "get" every 2 s until the file list is there, because
 /// TorrServer answers at once and resolves a magnet link in the background. Do the same.
-/// Lampa also adds the next torrent before it drops the last; only one fits in the cache,
-/// so the new one replaces it.
-async fn add_from_lampa(state: &Arc<AppState>, req: AddRequest) -> ApiResult<Value> {
+/// Lampa adds the next torrent before it drops the last. Allow that switch
+/// unless it would cut off a stream still open on another device.
+async fn add_from_lampa(
+    state: &Arc<AppState>,
+    req: AddRequest,
+    client: IpAddr,
+) -> ApiResult<Value> {
     let link = resume_link(&state.resume.lock(), &req.link);
     if let Some(value) = loaded(state, &link).await {
         return Ok(value);
@@ -867,7 +871,11 @@ async fn add_from_lampa(state: &Arc<AppState>, req: AddRequest) -> ApiResult<Val
     // Read the link before letting go of the torrent that's loaded.
     let input = input_from_link(state, &link).await?;
     let op = lock_cancelling(state, true, None).await?;
-    release(state, true).await?;
+    // The URL fetch may have overlapped a request for the same torrent.
+    if let Some(value) = loaded(state, &link).await {
+        return Ok(value);
+    }
+    release(state, true, Some(client)).await?;
     if state.factory.is_occupied() {
         return Err(conflict(
             "Previous torrent is still releasing memory; retry shortly",
@@ -1051,9 +1059,9 @@ async fn add_file(State(state): State<Arc<AppState>>, bytes: Bytes) -> ApiResult
 }
 /// Releases the loaded torrent, or cancels the one Lampa added that's still resolving.
 /// Lampa's "drop" keeps the link. Stop and "rem" forget it, even after an idle release.
-async fn stop(state: &AppState, resume: bool, hash: Option<&str>) -> ApiResult<()> {
-    let _op = lock_cancelling(state, resume, hash).await?;
-    release(state, resume).await
+async fn stop(state: &AppState, resume: bool, lampa: Option<(&str, IpAddr)>) -> ApiResult<()> {
+    let _op = lock_cancelling(state, resume, lampa.map(|(hash, _)| hash)).await?;
+    release(state, resume, lampa.map(|(_, client)| client)).await
 }
 /// Takes the add/stop lock. A torrent Lampa added that's still resolving is cancelled, and
 /// its task lets go of the lock as soon as it sees that.
@@ -1102,14 +1110,30 @@ async fn lock_cancelling(
     Ok(op)
 }
 /// Releases the loaded torrent. The caller holds the add/stop lock.
-async fn release(state: &AppState, resume: bool) -> ApiResult<()> {
+async fn release(state: &AppState, resume: bool, client: Option<IpAddr>) -> ApiResult<()> {
+    let mut slot = state.active.lock().await;
+    if let Some(active) = slot.as_ref()
+        && let Some(client) = client
+    {
+        // Check and cancel under the same lock used to register readers.
+        // The control page's explicit Stop remains available from anywhere.
+        let mut playback = active.playback.lock();
+        if playback.has_other_player(client) {
+            playback
+                .history
+                .push("Kept playing when another device tried to change the torrent");
+            return Err(conflict(
+                "Another device is playing or paused. Close its player or press Stop on the server page first.",
+            ));
+        }
+        active.cancel.cancel();
+    }
     if !resume {
         *state.resume.lock() = None;
     } else if let Some(r) = state.resume.lock().as_mut() {
         r.metadata = None;
         r.history.push("Torrent dropped");
     }
-    let mut slot = state.active.lock().await;
     if let Some(active) = slot.take() {
         let hash = active.handle.info_hash().as_string();
         *state.resume.lock() = active.link.clone().filter(|_| resume).map(|link| {
@@ -1200,11 +1224,12 @@ async fn current(state: &AppState) -> ApiResult<Active> {
 }
 async fn native_stream(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(file): Path<usize>,
     method: Method,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    stream_file(current(&state).await?, file, method, headers).await
+    stream_file(current(&state).await?, file, method, headers, peer.ip()).await
 }
 fn mime(path: &str) -> &'static str {
     match path
@@ -1229,6 +1254,7 @@ async fn stream_file(
     one_based: usize,
     method: Method,
     headers: HeaderMap,
+    client: IpAddr,
 ) -> ApiResult<Response> {
     let file = one_based
         .checked_sub(1)
@@ -1327,7 +1353,13 @@ async fn stream_file(
     };
     let mut reader = active.handle.clone().stream_from(file, range.start).await?;
     let playback = active.playback.clone();
-    playback.lock().open(id, file, range.start, range.len);
+    {
+        let mut playback = playback.lock();
+        if active.cancel.is_cancelled() {
+            return Err(conflict("The torrent was stopped"));
+        }
+        playback.open(id, client, file, range.start, range.len);
+    }
     // One queued chunk bounds HTTP buffering. The producer observes cancellation
     // even when a slow player stops polling the response body.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(1);
@@ -1338,6 +1370,26 @@ async fn stream_file(
         let result: std::io::Result<&'static str> = async {
             let mut remaining = range.len;
             while remaining > 0 {
+                // Wait for the previous chunk to leave the queue *before*
+                // starting a torrent read and its timeout. A paused TV can
+                // keep that chunk here for hours.
+                let waiting = Instant::now();
+                let slot = tokio::select! {
+                    _ = active.cancel.cancelled() => return Ok("Torrent stopped"),
+                    result = tx.reserve() => match result {
+                        Ok(slot) => slot,
+                        Err(_) => return Ok("Player closed the connection"),
+                    },
+                };
+                if handed_over != 0 {
+                    playback.lock().advance(id, 0);
+                    if waiting.elapsed() >= PLAYER_PAUSE
+                        && active.handle.ready_bytes(file, reader.position(), remaining) != Some(remaining)
+                        && let Some(live) = active.handle.live()
+                    {
+                        live.resume_playback();
+                    }
+                }
                 let mut buffer = vec![0u8; IO_CHUNK.min(remaining as usize)];
                 let read = tokio::select! {
                     _ = active.cancel.cancelled() => return Ok("Torrent stopped"),
@@ -1350,11 +1402,7 @@ async fn stream_file(
                 if read==0 { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof,"Torrent stream ended early")); }
                 buffer.truncate(read); remaining-=read as u64;
                 playback.lock().advance(id, read);
-                tokio::select! {
-                    _ = active.cancel.cancelled() => return Ok("Torrent stopped"),
-                    sent = tx.send(Ok(Bytes::from(buffer))) => if sent.is_err() { return Ok("Player closed the connection"); },
-                }
-                playback.lock().advance(id, 0);
+                slot.send(Ok(Bytes::from(buffer)));
                 first_bytes.get_or_insert_with(|| started.elapsed().as_millis() as u64);
                 handed_over += read as u64;
             }
@@ -1398,10 +1446,11 @@ struct CompatRequest {
 }
 async fn compat_torrents(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     CompatJson(req): CompatJson<CompatRequest>,
 ) -> ApiResult<Json<Value>> {
     match req.action.as_str() {
-        "add" => Ok(Json(add_from_lampa(&state, req.add).await?)),
+        "add" => Ok(Json(add_from_lampa(&state, req.add, peer.ip()).await?)),
         "list" => {
             let active = state.active.lock().await.as_ref().map(active_json);
             let pending = state.pending.lock().as_ref().map(pending_json);
@@ -1426,7 +1475,7 @@ async fn compat_torrents(
                 .ok_or(ApiError(StatusCode::NOT_FOUND, "Torrent not found".into()))
         }
         "rem" | "drop" => {
-            stop(&state, req.action == "drop", Some(&req.hash)).await?;
+            stop(&state, req.action == "drop", Some((&req.hash, peer.ip()))).await?;
             Ok(Json(json!({})))
         }
         "set" => {
@@ -1617,6 +1666,7 @@ fn start_preload(active: &Active, index: usize, cache_bytes: usize) -> ApiResult
 
 async fn compat_stream(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(q): Query<HashMap<String, String>>,
     method: Method,
     headers: HeaderMap,
@@ -1695,7 +1745,7 @@ async fn compat_stream(
         start_preload(&active, index, state.factory.snapshot().budget_bytes)?;
         return Ok(Json(active_json(&active)).into_response());
     }
-    stream_file(active, index, method, headers).await
+    stream_file(active, index, method, headers, peer.ip()).await
 }
 
 #[cfg(test)]

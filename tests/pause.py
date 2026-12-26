@@ -25,6 +25,7 @@ p.add_argument('--peers', type=int, default=3)
 p.add_argument('--peer-mbps', type=float, default=8, help='speed limit of each peer')
 p.add_argument('--idle-kick', type=float, default=3, help='seconds a peer lets an idle connection live')
 p.add_argument('--pause', type=float, default=30, help='seconds the player stays paused')
+p.add_argument('--router-pause', type=int, help='only run the 96 MiB cache test, pausing for this many seconds (at least 15)')
 p.add_argument('--idle-seconds', type=int, default=10, help='idle timeout for the held player (router default 300)')
 p.add_argument('--report', default='test-results/pause.json')
 args = p.parse_args()
@@ -45,12 +46,12 @@ def wait_for(check, seconds, failure):
         time.sleep(.1)
 
 @contextlib.contextmanager
-def server(swarm, name, idle_seconds=10, magnet=False, peer_limit=20):
+def server(swarm, name, idle_seconds=10, magnet=False, peer_limit=20, cache_mib=CACHE_MIB):
     """Runs the server with the swarm's torrent loaded; yields `request(path, headers=None)`."""
     with tempfile.TemporaryDirectory(prefix='torrstream-pause-') as tmp:
         log = report.with_suffix(f'.{name}.log')
         with log.open('w') as output:
-            process = subprocess.Popen([binary, '--listen', '127.0.0.1:0', '--cache-mib', str(CACHE_MIB), '--no-dht', '--idle-seconds', str(idle_seconds), '--peers', str(peer_limit)],
+            process = subprocess.Popen([binary, '--listen', '127.0.0.1:0', '--cache-mib', str(cache_mib), '--no-dht', '--idle-seconds', str(idle_seconds), '--peers', str(peer_limit)],
                                        cwd=tmp, stdout=output, stderr=output)
         try:
             for _ in range(200):
@@ -104,6 +105,52 @@ def events(request):
     with request('/api/peers') as r:
         return [event['message'] for event in json.load(r)['events']]
 
+# Reproduce a held TV response with the router's 24 cache slots. All
+# twelve peers depart during the pause and reject the first reconnect.
+if args.router_pause is not None:
+    if args.router_pause < 15:
+        p.error('--router-pause requires at least 15 seconds')
+    swarm = Swarm(256, peers=12, peer_mbps=40, piece_size=4 << 20,
+                  idle_kick=min(60, args.router_pause // 3), choke_before_kick=True)
+    with server(swarm, 'router', idle_seconds=300, cache_mib=96) as request:
+        with play(request, swarm) as held:
+            read(swarm, held, 0, 4 << 20)
+            time.sleep(args.router_pause)
+            t = status(request)['torrent']
+            assert t['active_readers'] == 1 and t['standby_peers'] == 12, t
+            assert t['playback']['state'] == 'waiting_for_player' and t['playback']['ready_bytes'] > 80 << 20, t
+            assert swarm.connections == swarm.kicked == 12
+            swarm.reject_handshakes = 12
+            longest = read(swarm, held, 4 << 20, 180 << 20)
+            assert longest < 10 and swarm.reject_handshakes == 0
+            history = events(request)
+            assert 'Waiting for the player to read' in history and 'Player is reading again' in history
+            assert status(request)['cache']['evictions'] > 0
+            mark(f'180 MiB verified after {args.router_pause} s with 12 refused reconnects, longest wait {longest:.2f} s')
+    report.write_text(json.dumps({'passed': passed, 'pause_seconds': args.router_pause,
+                                  'longest_wait_seconds': longest}, indent=2) + '\n')
+    raise SystemExit
+
+# After a long pause the peer may no longer accept the first connection.
+# A normal 10–20 s backoff already exceeds the TV's read timeout.
+retry_waits = {}
+for failure in ('refused', 'silent'):
+    swarm = Swarm(48, idle_kick=2, choke_before_kick=True)
+    with server(swarm, failure + '-reconnect') as request:
+        with play(request, swarm) as held:
+            read(swarm, held, 0, PIECE)
+            wait_for(lambda: status(request)['torrent']['standby_peers'] == 1, 8,
+                     'The verified peer never went on standby')
+            if failure == 'refused':
+                swarm.reject_handshakes = 1
+            else:
+                swarm.stall_handshakes = 1
+            wait_retry = read(swarm, held, PIECE, 16 * PIECE)
+            assert swarm.connections == 3 and wait_retry < 8, (swarm.connections, wait_retry)
+            assert status(request)['cache']['evictions'] > 0
+            retry_waits[failure] = round(wait_retry, 3)
+        mark(f'the same range survives a {failure} reconnect after a pause ({wait_retry:.2f} s)')
+
 # The first server delivers verified pieces and goes away on pause.
 # One silent peer or twenty choked peers occupy all the slots with
 # keepalives. An untried server waits ahead of the first in the queue.
@@ -129,7 +176,6 @@ for limit in (1, 20):
             assert recovery['promotions'] == 1 and recovery['rotations'] == 1, recovery
             assert recovery['lookups'] == 0
             wait_for(lambda: 'Released an unresponsive peer' in events(request), 3, 'Missing recovery event')
-            assert 'Waiting for the player to read' in events(request)
             assert 'Video data arrived' in events(request)
         mark(f'full pool ({limit} {"choked peers" if choked else "silent peer"}) recovered in {longest:.2f} s, verified peer first')
 
@@ -160,6 +206,9 @@ with server(swarm, 'paused', args.idle_seconds) as request:
     one_peer = (16 - CACHE_MIB) * 1048576 / (args.peer_mbps * 1e6 / 8)
     assert took_playing < .75 * one_peer, f'16 MiB took {took_playing:.1f} s; one peer alone needs {one_peer:.1f} s'
     assert live() == args.peers, f'Only {live()} of {args.peers} peers came back'
+    if args.pause >= 20:
+        history = events(request)
+        assert 'Waiting for the player to read' in history and 'Player is reading again' in history
     mark('playing on after a pause brings back as many peers as it takes')
     held.close()
 
@@ -280,6 +329,7 @@ with server(swarm, 'idle', magnet=True) as request:
 
 out = {'passed': passed, 'peers': args.peers, 'peer_mbps': args.peer_mbps, 'idle_kick_seconds': args.idle_kick,
        'idle_seconds': args.idle_seconds, 'choke_wait_seconds': round(wait_choke, 3),
+       'retry_wait_seconds': retry_waits,
        'boundary_wait_seconds': round(wait_boundary, 3), 'idle_resume_seconds': round(took_idle, 3),
        'pause_seconds': args.pause, 'idle_connections_closed': closed, 'reconnections_while_paused': reconnects,
        'longest_wait_playing_on_seconds': round(wait_playing, 3), 'playing_on_16_mib_seconds': round(took_playing, 3),

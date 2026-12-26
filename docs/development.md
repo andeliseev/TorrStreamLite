@@ -60,6 +60,8 @@ python3 tests/e2e.py --cache-mib 96 --size-mib 256 --rate-mbps 80 --report test-
 python3 tests/pause.py
 # Also try a held Lampa range past the router's five-minute idle interval.
 python3 tests/pause.py --idle-seconds 300 --pause 310 --idle-kick 60
+# An hour with the Keenetic cache and piece sizes, using local peers.
+python3 tests/pause.py --router-pause 3600 --report test-results/hour.json
 python3 tests/lampa.py
 python3 tests/network.py
 python3 tests/smoke.py
@@ -87,7 +89,9 @@ The local peer speaks the real BitTorrent protocol and never contacts public swa
 - A paused player with a full cache, so peers have nothing to send for longer than the 15 s read timeout: they stay connected, and the next seek starts at once. The test peers drop a connection that stays silent for 12 s, as real ones do after a few minutes, so this also checks the engine's keep-alives
 - A long pause with peers that close a connection that asks for nothing, as qBittorrent does after 60 s (the test peers after 3 s): nothing connects to them again while the player is paused; playing on gets its data within seconds, from as many peers as it takes; and a seek after a second pause starts at once, with every peer back. Then the end of a file, where one peer takes a piece and sends nothing while the others have closed their connections: one of them comes back for it (`tests/pause.py`)
 - Run with one slot taken by a silent peer, then with all 20 slots taken by peers withholding upload slots. The test checks that pausing never causes a rotation, the original serving peer gets in ahead of an untried address, and 16 MiB arrive in the same response. It checks standby counts, verified data ahead, the player's wait state, and recovery events.
-- The same test exercises a peer that sends Choke just before closing, a first block delayed 6 s across a 15 s read deadline without another peer to take over, and a new Lampa range after an idle release. The last case loads a magnet, closes the player and verifies that the cache is gone. It then delays metadata beyond the simulated TV's 10 s timeout and reads 16 MiB through a 6 MiB cache. Stop after a second idle release must forget the torrent. The test shortens the idle interval to 10 s for these cases.
+- The only verified peer closes during a pause. On reconnect it either refuses the handshake or accepts TCP and stays silent. The same range must continue past the 6 MiB cache without hitting the simulated TV's 10 s read deadline. The optional `--router-pause SECONDS` run uses a 96 MiB cache, 4 MiB pieces and twelve local peers. It holds a single range open, rejects twelve handshakes after resume and checks the next 180 MiB byte for byte.
+- `tests/network.py` holds a TV stream open on the LAN address while a second Lampa client on loopback tries to add, preload and poll a different torrent and to drop or remove the current one. The original response must deliver 12 MiB through a 6 MiB cache. `tests/lampa.py` checks that the same TV can still switch torrents before closing its previous request.
+- `tests/pause.py` also exercises a peer that sends Choke just before closing, a first block delayed 6 s across a 15 s read deadline without another peer to take over, and a new Lampa range after an idle release. The last case loads a magnet, closes the player and verifies that the cache is gone. It then delays metadata beyond the simulated TV's 10 s timeout and reads 16 MiB through a 6 MiB cache. Stop after a second idle release must forget the torrent. The test shortens the idle interval to 10 s for these cases.
 - Twelve peers limited to 10 Mbps each: they all send at once, faster than four could
 - One torrent at a time, invalid ranges, and HEAD requests that download nothing
 - Stop during a slow HTTP response, cache teardown, and no files written by the server
@@ -140,6 +144,8 @@ A pause on the same router, 2026-11-27, with a build of the sources after 0.2.11
 | The next 5 s | 10 peers, 8.0 MB/s; 60 MiB in those 10 s |
 
 The download then stopped again, with the film paused, so nothing after those ten seconds was seen. A few hours earlier, with the build before this change and three qBittorrent peers connected, all three closed 63 s after the downloads stopped and came back 10 to 20 s later; the film was closed then.
+
+On a Keenetic running 0.2.13, a paused stream had 90 MiB ready in a 96 MiB cache. Preloading a different torrent on a second TV closed the first stream even though playback never started on the second TV. The original torrent came back with no video reader. The next video request was for the following file. The server stayed up throughout.
 
 ## Third-party notices
 

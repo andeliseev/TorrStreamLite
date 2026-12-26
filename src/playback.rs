@@ -4,11 +4,15 @@ use librqbit::ManagedTorrent;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
+    net::IpAddr,
     time::{Duration, Instant},
 };
 
 const EVENT_LIMIT: usize = 32;
 const SLOW: Duration = Duration::from_secs(2);
+// The Samsung player routinely leaves 3–4 s between reads. Recording
+// each gap would flush an actual pause out of the history in a minute.
+pub const PLAYER_PAUSE: Duration = Duration::from_secs(10);
 
 #[derive(Default, Clone)]
 pub struct History(VecDeque<(Instant, &'static str)>);
@@ -33,6 +37,8 @@ impl History {
 // One per HTTP response with a reader permit. HEAD and preload don't count.
 struct Stream {
     id: u64,
+    // Only while the response is open. Never copied to status or history.
+    client: IpAddr,
     file: usize,
     position: u64,
     end: u64,
@@ -45,7 +51,8 @@ struct Stream {
 
 impl Stream {
     fn report_wait(&mut self, history: &mut History) {
-        if !self.reported && self.changed.elapsed() >= SLOW {
+        let threshold = if self.sending { PLAYER_PAUSE } else { SLOW };
+        if !self.reported && self.changed.elapsed() >= threshold {
             self.reported = true;
             history.push(if self.sending {
                 "Waiting for the player to read"
@@ -105,9 +112,16 @@ pub struct Playback {
 }
 
 impl Playback {
-    pub fn open(&mut self, id: u64, file: usize, start: u64, length: u64) {
+    pub fn has_other_player(&self, client: IpAddr) -> bool {
+        self.streams
+            .iter()
+            .any(|s| s.client != client.to_canonical())
+    }
+
+    pub fn open(&mut self, id: u64, client: IpAddr, file: usize, start: u64, length: u64) {
         self.streams.push(Stream {
             id,
+            client: client.to_canonical(),
             file,
             position: start,
             end: start + length,
@@ -129,8 +143,10 @@ impl Playback {
         let now = Instant::now();
         // A wait can end between two one-second observations.
         s.report_wait(&mut self.history);
-        if s.reported {
+        if now.duration_since(s.changed) >= SLOW {
             s.samples.clear();
+        }
+        if s.reported {
             self.history.push(if s.sending {
                 "Player is reading again"
             } else {
@@ -196,12 +212,13 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const TV: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 2));
 
     #[test]
     fn short_probe_does_not_replace_playback() {
         let mut p = Playback::default();
-        p.open(1, 0, 100, 1000);
-        p.open(2, 1, 0, 100);
+        p.open(1, TV, 0, 100, 1000);
+        p.open(2, TV, 1, 0, 100);
         p.advance(1, 256);
         assert_eq!(p.primary().unwrap().position, 356);
         p.close(1, "Closed");
@@ -213,7 +230,7 @@ mod tests {
     #[test]
     fn estimate_excludes_startup_and_expires_on_pause() {
         let mut p = Playback::default();
-        p.open(1, 0, 0, 10000);
+        p.open(1, TV, 0, 0, 10000);
         let s = &mut p.streams[0];
         let now = Instant::now();
         assert_eq!(s.seconds(500), None);
@@ -229,7 +246,32 @@ mod tests {
         p.observe(true, (0, 0, 0));
         p.advance(1, 0);
         assert_eq!(p.primary().unwrap().seconds(500), None);
+        assert_eq!(
+            p.history.0.len(),
+            1,
+            "short gaps are common during playback"
+        );
+        p.advance(1, 128);
+        p.streams[0].changed -= PLAYER_PAUSE;
+        p.advance(1, 0);
+        assert_eq!(p.history.0.len(), 3);
         assert_eq!(p.history.0.back().unwrap().1, "Player is reading again");
+    }
+
+    #[test]
+    fn only_open_players_protect_their_streams() {
+        let mut p = Playback::default();
+        let other = "192.168.1.3".parse().unwrap();
+        p.open(1, TV, 0, 0, 10000);
+        assert!(!p.has_other_player("::ffff:192.168.1.2".parse().unwrap()));
+        assert!(p.has_other_player(other));
+        p.open(2, other, 1, 0, 20);
+        assert!(p.has_other_player(TV));
+        assert!(p.has_other_player(other));
+        p.close(1, "Closed");
+        assert!(!p.has_other_player(other));
+        p.close(2, "Closed");
+        assert!(!p.has_other_player(TV));
     }
 
     #[test]

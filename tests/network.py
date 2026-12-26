@@ -116,6 +116,55 @@ with tempfile.TemporaryDirectory(prefix='torrstream-network-') as tmp:
         with request(lan, '/stream?link=' + torrent['hash'] + '&m3u') as r:
             assert lan.encode() in r.read()
         mark('Byte ranges and playlist URLs work over LAN')
+
+        # A TV leaves a range open on the LAN. Lampa on a different device
+        # (loopback here) tries to load another torrent before the TV resumes.
+        other = Swarm(24)
+        try:
+            path = '/stream/movie.mkv?link=' + torrent['hash'] + '&index=2&play'
+            with request(lan, path, headers={'Range': 'bytes=0-'}) as held:
+                assert held.read(1024) == payload(swarm.prefix, 1024)
+                for _ in range(80):
+                    playback = api(base, '/api/status')['torrent']['playback']
+                    if playback and playback['state'] == 'waiting_for_player':
+                        break
+                    time.sleep(.1)
+                else:
+                    raise AssertionError('The TV did not pause')
+                new_link = other.tracker_url.replace('/announce', '/file.torrent')
+                same = api(base, '/torrents', {'action': 'add', 'link': torrent['hash']})
+                assert same['hash'] == torrent['hash']
+                for body in ({'action': 'add', 'link': new_link},
+                             {'action': 'add', 'link': 'magnet:?xt=urn:btih:' + other.info_hash.hex()},
+                             {'action': 'drop', 'hash': torrent['hash']},
+                             {'action': 'rem', 'hash': torrent['hash']}):
+                    try:
+                        api(base, '/torrents', body)
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 409, error.code
+                    else:
+                        raise AssertionError(f"Another device could {body['action']} over the paused TV")
+                # The second TV never needs to press Play. Its preload and
+                # status requests can follow a selection even if add failed.
+                other_path = '/stream?link=' + other.info_hash.hex() + '&index=2&'
+                for action in ('preload', 'stat'):
+                    try:
+                        api(base, other_path + action)
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 409, error.code
+                    else:
+                        raise AssertionError(f'Another device could {action} a different torrent')
+                assert api(lan, '/stream?link=' + torrent['hash'] + '&stat')['hash'] == torrent['hash']
+                current = api(base, '/api/status')['torrent']
+                assert current['hash'] == torrent['hash'] and current['active_readers'] == 1
+                events = api(base, '/api/peers')['events']
+                assert any('another device' in event['message'] for event in events)
+                assert urllib.parse.urlsplit(lan).hostname not in json.dumps(events)
+                assert held.read(12 << 20) == payload(swarm.prefix + 1024, 12 << 20)
+            mark('A second device cannot interrupt a paused TV by selecting, preloading or dropping a torrent')
+        finally:
+            other.close()
+
         parsed = urllib.parse.urlsplit(lan)
         connection = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
         connection.request('GET', '/api/stream/2')

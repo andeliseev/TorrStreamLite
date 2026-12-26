@@ -255,12 +255,15 @@ def main():
                 return {'action': 'add', 'link': link, 'title': '[LAMPA] ' + title, 'poster': '',
                         'data': '{}', 'category': 'movie', 'save_to_db': 'false'}
             other_url = other.tracker_url.replace('/announce', '/file.torrent')
-            next_one = api('/torrents', lampa_add(other_url, 'Next movie'))
+            with request(stream + '&play', origin=None, headers=samsung) as current:
+                assert current.read(10003) == payload(swarm.prefix, 10003)
+                assert api('/api/status', origin=base)['torrent']['active_readers'] == 1
+                next_one = api('/torrents', lampa_add(other_url, 'Next movie'))
             assert next_one['hash'] == other.info_hash.hex() and next_one['file_stats']
             # A late "drop" of the last one leaves the new one alone.
             error(404, '/torrents', data={'action': 'drop', 'hash': hash_value})
             assert api('/api/status', origin=base)['torrent']['hash'] == other.info_hash.hex()
-            mark('Opening another torrent in Lampa replaces the one it played before')
+            mark('The same TV can switch torrents before closing the old stream')
 
             # Lampa gives "add" 30 s, then asks "get" every 2 s until the files are there,
             # because TorrServer answers at once and resolves a magnet link in the background.

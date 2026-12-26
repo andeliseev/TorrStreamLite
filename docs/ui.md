@@ -47,6 +47,8 @@ A .torrent file dropped anywhere on the window is added, and so is a magnet link
 
 `/api/peers` returns connected peers up to the peer limit, plus the 32 most recent playback events. **Download → Recent playback** shows each event with its age. The page calculates peer speeds from received-byte differences and the server's monotonic sample time. New peers, reconnections, counter resets, a different torrent and gaps longer than 10 s start a fresh baseline. The dialog polls every 1.5 s only while open and visible, cancels pending requests when it closes, and keeps two snapshots at most.
 
+The sidebar shows a wait after two seconds. Recent playback records waits for the TV only after ten seconds because the player normally reads in bursts. Waits for torrent data still appear after two seconds.
+
 ## The Mac window
 
 `macos/App.swift` is the whole native app:

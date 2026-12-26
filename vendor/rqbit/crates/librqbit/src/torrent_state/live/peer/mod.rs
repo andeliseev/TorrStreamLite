@@ -34,6 +34,8 @@ pub(crate) struct Peer {
     /// When we last started connecting, cleared once this connection delivered a piece.
     last_connect: Option<Instant>,
     verified: bool,
+    /// One short retry for a transport failure, renewed only by verified data.
+    retry_available: bool,
 }
 
 impl Peer {
@@ -55,6 +57,7 @@ impl Peer {
             outgoing_address: None,
             last_connect: None,
             verified: false,
+            retry_available: false,
         }
     }
 
@@ -66,13 +69,19 @@ impl Peer {
             state: Default::default(),
             last_connect: None,
             verified: false,
+            retry_available: false,
         }
     }
 
     pub(crate) fn on_verified_piece(&mut self) {
         self.verified = true;
+        self.retry_available = true;
         self.stats.reset_backoff();
         self.last_connect = None;
+    }
+
+    pub(crate) fn take_retry(&mut self) -> bool {
+        std::mem::take(&mut self.retry_available)
     }
 
     pub(crate) fn verified_on_connection(&self) -> bool {
@@ -468,5 +477,18 @@ mod tests {
         assert!(!peer.can_retry_idle(delay));
         peer.on_verified_piece();
         assert!(peer.can_retry_idle(delay));
+    }
+
+    #[test]
+    fn reconnecting_alone_never_earns_another_short_retry() {
+        let mut peer = Peer::new_with_outgoing_address("127.0.0.1:1234".parse().unwrap());
+        assert!(!peer.take_retry());
+        peer.on_verified_piece();
+        peer.last_connect = Some(Instant::now());
+        assert!(peer.take_retry());
+        peer.stats.reset_backoff();
+        assert!(!peer.take_retry());
+        peer.on_verified_piece();
+        assert!(peer.take_retry());
     }
 }

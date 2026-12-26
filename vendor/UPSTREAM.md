@@ -28,6 +28,7 @@ Local changes supporting bounded RAM streaming:
 
 - `torrent_state/live/{mod.rs,peer/mod.rs,recovery.rs}`: when a connection slot opens, prefer queued peers with verified deliveries and lower piece times. Serialize RAM candidate admission across discovery sources. On a blocked RAM read, retire an unresponsive connection if normal takeovers did not work. Track useful data separately from control traffic. Limit extra discovery to short, non-announcing DHT lookups on public torrents with DHT enabled.
 - `piece_tracker.rs`, `torrent_state/streaming.rs`: expose stalled ownership and blocked readers to the RAM scheduler. Report contiguous verified bytes from a file-relative read position with a caller-provided limit.
+- `torrent_state/live/{mod.rs,peer/mod.rs}`: resume standby peers when a held HTTP response starts moving again. For outgoing RAM connections the connect timeout covers setup through the first bitfield or Have. One verified piece earns one early retry after a transport failure, including a refused or silent handshake.
 
 A test fix: in `tests/fake_peer.rs`, `test_fake_peer_downloads_a_block_from_a_seeder` waits for the seeder's upload counter. The seeder updates it when its write returns, which can be after the peer has read the block, so the test failed now and then on Linux.
 

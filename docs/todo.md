@@ -17,6 +17,7 @@ Nothing here is committed to; it's a list of things noticed so far. Rough priori
 
 ## Performance
 
+- [ ] On 0.2.13 the router released an idle torrent every five minutes and reopened it seconds later without a video reader. Check whether Lampa's status polls can use saved metadata until a player requests video.
 - [ ] Swarms whose peers accept no connections can't be used: the app only connects out, over TCP. Measured on a real swarm of 217 addresses (direct connection, no VPN): 49 accepted TCP, 17 answered the handshake (8%), 28 were junk that reset at once, and uTP reached only 2 more. A small torrent's 5–9 addresses can all be dead. What other clients add is incoming connections: a listening port announced to trackers and the DHT, opened with UPnP. That's a listener facing the internet, to be designed with the security rules
 - [ ] A magnet link's lookup asks each peer once. When all have failed and no new ones come, ask them again instead of waiting out the 85 s
 - [ ] Every add announces to the trackers again, also inside their minimum interval: Lampa's retries make that every 90 s. Remember a tracker's last answer for the same torrent for its interval
