@@ -65,6 +65,7 @@ pub struct Resume {
     link: Option<String>,
     metadata: Option<Bytes>,
     history: History,
+    last_peers: Option<Value>,
 }
 impl Resume {
     fn link_only(hash: String, link: String) -> Self {
@@ -73,11 +74,13 @@ impl Resume {
             link: Some(link),
             metadata: None,
             history: Default::default(),
+            last_peers: None,
         }
     }
 }
 #[derive(Clone)]
 pub struct Active {
+    discovery: Arc<MetadataLookup>,
     handle: Arc<ManagedTorrent>,
     playback: Arc<parking_lot::Mutex<Playback>>,
     pub cancel: CancellationToken,
@@ -128,6 +131,7 @@ impl Drop for ClearLookup<'_> {
     }
 }
 struct Preload {
+    started: Instant,
     file: usize,
     target: u64,
     loaded: AtomicU64,
@@ -679,6 +683,31 @@ fn says_unregistered(reason: &str) -> bool {
     .iter()
     .any(|phrase| reason.contains(phrase))
 }
+fn peer_report(a: &Active) -> Option<Value> {
+    let live = a.handle.live()?;
+    let mut report = live.peer_diagnostics();
+    report["trackers"] = a.discovery.tracker_summary();
+    report["active"] = json!(true);
+    Some(report)
+}
+
+fn saved_peer_report(a: &Active) -> Option<Value> {
+    let mut report = peer_report(a)?;
+    report["active"] = json!(false);
+    Some(report)
+}
+
+fn discovery_report(state: &AppState, active: Option<&Active>) -> Option<Value> {
+    match active {
+        Some(a) => peer_report(a),
+        None => state
+            .resume
+            .lock()
+            .as_ref()
+            .and_then(|r| r.last_peers.clone()),
+    }
+}
+
 async fn peer_details(State(state): State<Arc<AppState>>) -> Response {
     let active = state.active.lock().await.clone();
     let events = match &active {
@@ -718,6 +747,7 @@ async fn peer_details(State(state): State<Arc<AppState>>) -> Response {
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
             "session":session, "sampled_at_ms":state.started.elapsed().as_millis(),
+            "discovery":discovery_report(&state, active.as_ref()),
             "peer_limit":state.config.peers, "peers":peers, "events":events
         })),
     )
@@ -961,6 +991,7 @@ async fn start_torrent(
         started: Instant::now(),
     });
     let clear = ClearLookup(&state.lookup);
+    let discovery = lookup.clone().unwrap_or_default();
     let seconds = state.config.lookup_seconds;
     let result = tokio::time::timeout(
         Duration::from_secs(seconds),
@@ -969,7 +1000,7 @@ async fn start_torrent(
             Some(AddTorrentOptions {
                 only_files: Some(Vec::new()),
                 overwrite: true,
-                metadata_lookup: lookup.clone(),
+                metadata_lookup: Some(discovery.clone()),
                 ..Default::default()
             }),
         ),
@@ -1000,6 +1031,7 @@ async fn start_torrent(
     }
     let max_readers = state.factory.snapshot().slots.saturating_sub(1).clamp(1, 4);
     Ok(Active {
+        discovery,
         playback: Default::default(),
         title: if req.title.is_empty() {
             handle.name().unwrap_or_else(|| "Torrent".into())
@@ -1138,6 +1170,7 @@ async fn release(state: &AppState, resume: bool, client: Option<IpAddr>) -> ApiR
         let hash = active.handle.info_hash().as_string();
         *state.resume.lock() = active.link.clone().filter(|_| resume).map(|link| {
             let mut saved = Resume::link_only(hash, link);
+            saved.last_peers = saved_peer_report(&active);
             saved.history = active.playback.lock().history.clone();
             saved.history.push("Torrent dropped");
             saved
@@ -1175,9 +1208,16 @@ pub async fn idle_watchdog(weak: Weak<AppState>) {
         if let Some(a) = state.active.lock().await.as_ref()
             && let Some(live) = a.handle.live()
         {
-            a.playback.lock().observe(
+            let warming = a.preload.lock().as_ref().is_some_and(|p| {
+                p.running.load(Ordering::Relaxed) && p.started.elapsed() >= Duration::from_secs(5)
+            });
+            let mut playback = a.playback.lock();
+            playback.observe(
                 live.stats_snapshot().peer_stats.live > 0,
                 live.playback_recovery_counts(),
+            );
+            live.set_low_buffer(
+                warming || playback.needs_peers(&a.handle, live.get_downloaded_bytes()),
             );
         }
         if state.config.idle_seconds == 0 {
@@ -1206,6 +1246,7 @@ pub async fn idle_watchdog(weak: Weak<AppState>) {
                 hash: active.handle.info_hash().as_string(),
                 link: active.link.clone(),
                 metadata,
+                last_peers: saved_peer_report(&active),
                 history: {
                     let mut history = active.playback.lock().history.clone();
                     history.push("Idle video cache released");
@@ -1624,6 +1665,7 @@ fn start_preload(active: &Active, index: usize, cache_bytes: usize) -> ApiResult
     }
     // Warm a small head window within the existing cache, not a second buffer.
     let preload = Arc::new(Preload {
+        started: Instant::now(),
         file,
         target: size.min(8 * 1024 * 1024).min((cache_bytes / 4) as u64),
         loaded: AtomicU64::new(0),

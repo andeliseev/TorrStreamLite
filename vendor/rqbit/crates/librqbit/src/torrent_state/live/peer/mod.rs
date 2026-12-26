@@ -315,6 +315,7 @@ pub(crate) struct LivePeerState {
     // The first request after a gap, when the read timer may already be about to expire.
     requests_since: Instant,
     pub(super) last_data: Instant,
+    block_interval: Duration,
     pub(super) retiring: bool,
 
     // Bounded tolerance for chunks that arrive after we cancel requests.
@@ -346,6 +347,7 @@ impl LivePeerState {
             inflight_requests: Default::default(),
             requests_since: Instant::now(),
             last_data: Instant::now(),
+            block_interval: Duration::from_millis(100),
             retiring: false,
             late_cancelled_request_tolerance: 0,
             request_slots_changed: Default::default(),
@@ -364,6 +366,12 @@ impl LivePeerState {
 
     pub fn requested_inflight_count(&self) -> usize {
         self.inflight_requests.len()
+    }
+
+    /// About 300 ms of work per peer. Avoid leaving the tail of each
+    /// shared piece behind a full queue on the slowest connection.
+    pub(super) fn block_window(&self) -> usize {
+        (300_000 / self.block_interval.as_micros().max(1)).clamp(2, 16) as usize
     }
 
     pub fn add_inflight_request(&mut self, chunk: ChunkInfo) -> bool {
@@ -387,7 +395,12 @@ impl LivePeerState {
 
     pub fn remove_inflight_request(&mut self, chunk: &ChunkInfo) -> RemoveInflightRequestResult {
         if self.inflight_requests.remove(chunk) {
-            self.last_data = Instant::now();
+            let now = Instant::now();
+            // Count time with outstanding requests, excluding idle pauses.
+            let interval = now.duration_since(self.last_data.max(self.requests_since));
+            self.block_interval =
+                (self.block_interval * 7 + interval.min(Duration::from_millis(500))) / 8;
+            self.last_data = now;
             self.request_slots_changed.notify_waiters();
             return RemoveInflightRequestResult::Expected;
         }
@@ -403,13 +416,17 @@ impl LivePeerState {
     }
 
     pub fn cancel_inflight_requests_for_piece(&mut self, piece: ValidPieceIndex) {
+        self.cancel_matching_requests(|req| req.piece_index == piece);
+    }
+
+    pub(super) fn cancel_matching_requests(&mut self, matches: impl Fn(&ChunkInfo) -> bool) {
         let tx = &self.tx;
         let late_cancelled_request_tolerance = &mut self.late_cancelled_request_tolerance;
         let before = self.inflight_requests.len();
         self.inflight_requests.retain(|req| {
-            if req.piece_index == piece {
+            if matches(req) {
                 let _ = tx.send(WriterRequest::Message(Message::Cancel(Request {
-                    index: piece.get(),
+                    index: req.piece_index.get(),
                     begin: req.offset,
                     length: req.size,
                 })));

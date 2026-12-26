@@ -20,6 +20,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub(super) struct Counters {
     pub(super) queued: AtomicBool,
+    pub(super) low_buffer: AtomicBool,
     promoted: AtomicU64,
     rotations: AtomicU64,
     refreshes: AtomicU64,
@@ -34,44 +35,67 @@ pub(super) struct Watch {
 
 impl Watch {
     pub(super) fn tick(&mut self, live: &Arc<TorrentStateLive>, wanted: Option<u32>) {
-        let Some(piece) = wanted.filter(|&p| live.streams.waiting_for(&live.lengths, p)) else {
-            self.blocked = None;
-            return;
-        };
-        let elapsed = match self.blocked {
-            Some((p, start)) if p == piece => start.elapsed(),
-            _ => {
-                self.blocked = Some((piece, Instant::now()));
-                return;
-            }
-        };
-        // At least two scheduler ticks for another connected peer to take over.
-        if elapsed < Duration::from_millis(250) {
-            return;
-        }
         let queued = live.recovery.queued.load(Relaxed);
-        if self
-            .last_rotation
-            .is_none_or(|t| t.elapsed() >= ROTATE_AFTER)
-            && live.rotate_blocked_peer(piece, elapsed, queued)
-        {
-            self.last_rotation = Some(Instant::now());
-            live.recovery.rotations.fetch_add(1, Relaxed);
+        let mut stalled = None;
+        if let Some(piece) = wanted.filter(|&p| live.streams.waiting_for(&live.lengths, p)) {
+            let elapsed = match self.blocked {
+                Some((p, start)) if p == piece => start.elapsed(),
+                _ => {
+                    self.blocked = Some((piece, Instant::now()));
+                    Duration::ZERO
+                }
+            };
+            // Only a genuinely blocked read can displace an existing peer.
+            if elapsed >= Duration::from_millis(250)
+                && self
+                    .last_rotation
+                    .is_none_or(|t| t.elapsed() >= ROTATE_AFTER)
+                && live.rotate_blocked_peer(piece, elapsed, queued)
+            {
+                self.last_rotation = Some(Instant::now());
+                live.recovery.rotations.fetch_add(1, Relaxed);
+            }
+            if elapsed >= REFRESH_AFTER {
+                stalled = Some(piece);
+            }
+        } else {
+            self.blocked = None;
         }
-        if elapsed >= REFRESH_AFTER
+        // Both triggers share one cooldown. Don't compete with pending attempts.
+        if (stalled.is_some() || live.recovery.low_buffer.load(Relaxed))
             && !queued
+            && live.peers.stats.queued.load(Relaxed) == 0
             && live.peers.stats.connecting.load(Relaxed) == 0
             && self
                 .last_refresh
                 .is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL)
+            && live.discovery_needed(stalled)
         {
             self.last_refresh = Some(Instant::now());
-            live.refresh_discovery(piece);
+            live.refresh_discovery(stalled);
         }
     }
 }
 
 impl TorrentStateLive {
+    /// Updated once per second by the HTTP playback observer, independently of the UI.
+    pub fn set_low_buffer(&self, needed: bool) {
+        self.recovery.low_buffer.store(needed, Relaxed);
+    }
+
+    fn discovery_needed(&self, stalled: Option<u32>) -> bool {
+        match stalled {
+            Some(piece) => self.streams.waiting_for(&self.lengths, piece),
+            None => {
+                // Only search ahead when we have room. A genuinely stalled
+                // read can still use a replacement even with a full pool.
+                self.peer_semaphore.available_permits() != 0
+                    && self.recovery.low_buffer.load(Relaxed)
+                    && self.streams.streamed_file_ids().next().is_some()
+            }
+        }
+    }
+
     /// Queue promotions, blocked connections replaced, extra DHT lookups.
     pub fn playback_recovery_counts(&self) -> (u64, u64, u64) {
         (
@@ -134,6 +158,19 @@ impl TorrentStateLive {
         {
             return false;
         }
+        // The reader can have been blocked long before this peer connected.
+        // last_data starts at connection time and advances on video chunks.
+        // Give each peer its own allowance when no replacement is waiting.
+        let min_silence = if owner.is_some() {
+            RAM_STALL
+        } else {
+            ROTATE_AFTER
+        };
+        let min_silence = if queued {
+            min_silence
+        } else {
+            min_silence.max(allowance)
+        };
         let victim = if let Some(addr) = owner {
             // The piece tracker has already allowed five seconds without
             // useful data. A TCP keepalive doesn't reset that deadline.
@@ -152,7 +189,7 @@ impl TorrentStateLive {
                     let l = p.get_live()?;
                     (!l.retiring
                         && l.requested_inflight_count() == 0
-                        && l.last_data.elapsed() >= ROTATE_AFTER)
+                        && l.last_data.elapsed() >= min_silence)
                         .then(|| (p.addr, p.playback_priority()))
                 })
                 .max_by_key(|(_, priority)| *priority)
@@ -169,23 +206,23 @@ impl TorrentStateLive {
                 let Some(peer) = candidate.get_live_mut() else {
                     return false;
                 };
-                if peer.retiring || !self.streams.waiting_for(&self.lengths, piece) {
+                if peer.retiring
+                    || peer.last_data.elapsed() < min_silence
+                    || !self.streams.waiting_for(&self.lengths, piece)
+                {
                     return false;
                 }
                 if owner.is_some() {
-                    if peer.last_data.elapsed() < RAM_STALL
-                        || self
-                            .lock_read("check stalled owner")
-                            .get_pieces()
-                            .ok()
-                            .and_then(|p| p.stalled_owner(piece))
-                            != owner
+                    if self
+                        .lock_read("check stalled owner")
+                        .get_pieces()
+                        .ok()
+                        .and_then(|p| p.stalled_owner(piece))
+                        != owner
                     {
                         return false;
                     }
-                } else if peer.requested_inflight_count() != 0
-                    || peer.last_data.elapsed() < ROTATE_AFTER
-                {
+                } else if peer.requested_inflight_count() != 0 {
                     return false;
                 }
                 // Normal teardown releases reservations and wakes the other peers.
@@ -202,7 +239,7 @@ impl TorrentStateLive {
             .unwrap_or(false)
     }
 
-    fn refresh_discovery(self: &Arc<Self>, piece: u32) {
+    fn refresh_discovery(self: &Arc<Self>, stalled: Option<u32>) {
         // Respect the torrent's privacy, session settings and the tracker
         // schedule. One short, non-announcing DHT lookup, cancelled on stop.
         if self.info().info().private || self.peers.states.len() >= super::MAX_RAM_CANDIDATES {
@@ -212,21 +249,41 @@ impl TorrentStateLive {
             return;
         };
         let Some(dht) = session.get_dht() else { return };
-        let mut candidates = dht.get_peers(self.info_hash(), None).take(32);
+        // The first replies often repeat the entire pool. Bound both raw
+        // work and new connections, without spending new slots on repeats.
+        let round = self.recovery.refreshes.fetch_add(1, Relaxed);
+        let mut candidates = dht
+            .get_peers_for_recovery(self.info_hash(), round)
+            .take(256);
+        self.report.lookup(if stalled.is_some() {
+            "blocked"
+        } else {
+            "early"
+        });
         let weak = Arc::downgrade(self);
-        self.recovery.refreshes.fetch_add(1, Relaxed);
         self.spawn(
             tracing::debug_span!("ram_discovery"),
             "ram_discovery",
             async move {
                 let _ = tokio::time::timeout(REFRESH_AFTER, async {
+                    let mut admitted = 0;
                     while let Some(addr) = candidates.next().await {
                         let Some(live) = weak.upgrade() else { break };
-                        if !live.streams.waiting_for(&live.lengths, piece) {
+                        if !live.discovery_needed(stalled)
+                            || live.peers.states.len() >= super::MAX_RAM_CANDIDATES
+                        {
                             break;
                         }
-                        let _ = live.add_peer_if_not_seen(addr);
+                        let added = live.add_peer_if_not_seen(addr)?;
+                        live.report.result(added);
+                        if added {
+                            admitted += 1;
+                            if admitted == 32 {
+                                break;
+                            }
+                        }
                     }
+                    Ok::<(), crate::Error>(())
                 })
                 .await;
                 Ok(())

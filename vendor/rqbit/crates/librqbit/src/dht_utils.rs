@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     net::SocketAddr,
     sync::{
         Arc,
@@ -46,8 +46,125 @@ pub struct MetadataLookup {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum TrackerAnswer {
     Unreachable,
+    HttpStatus(u16),
     Refused(String),
     Peers(usize),
+}
+
+// Tracker text is untrusted and may include credentials or URLs. Only send
+// fixed labels to the diagnostic report, including for unfamiliar messages.
+fn refusal_category(reason: &str) -> &'static str {
+    let reason = reason.to_lowercase();
+    let has = |parts: &[&str]| parts.iter().any(|s| reason.contains(s));
+    if has(&[
+        "passkey",
+        "pass key",
+        "authkey",
+        "auth key",
+        "invalid key",
+        "invalid token",
+        "пасскей",
+        "пасс-кей",
+    ]) {
+        "passkey_or_token"
+    } else if has(&[
+        "too frequent",
+        "rate limit",
+        "too many requests",
+        "too soon",
+        "slow down",
+        "minimum interval",
+        "слишком част",
+    ]) {
+        "rate_limited"
+    } else if has(&["client", "peer_id", "peer id", "клиент"]) {
+        "client_or_peer_id"
+    } else if has(&[
+        "invalid port",
+        "port is",
+        "port not",
+        "port blocked",
+        "port banned",
+        "port blacklisted",
+        "your port",
+        "bad port",
+        "порт ",
+    ]) {
+        "port"
+    } else if has(&[
+        "ip address",
+        "ip ban",
+        "ip block",
+        "your ip",
+        " ip ",
+        "ip-адрес",
+    ]) {
+        "ip_address"
+    } else if has(&[
+        "not logged",
+        "log in",
+        "login",
+        "user",
+        "account",
+        "authentication",
+        "авторизац",
+        "пользовател",
+    ]) {
+        "account_or_login"
+    } else if has(&[
+        "unregistered torrent",
+        "unregistered info",
+        "not registered",
+        "torrent not found",
+        "hash not found",
+        "unknown torrent",
+        "unknown info",
+        "no such torrent",
+        "torrent does not exist",
+        "не зарегистрирован",
+        "не найден",
+    ]) {
+        "torrent_not_registered"
+    } else if has(&[
+        "banned torrent",
+        "torrent banned",
+        "torrent deleted",
+        "torrent removed",
+        "раздача закрыта",
+        "раздача удалена",
+    ]) {
+        "torrent_disabled"
+    } else if has(&[
+        "not authorized",
+        "unauthorized",
+        "not allowed",
+        "forbidden",
+        "denied",
+        "permission",
+        "private tracker",
+        "запрещ",
+    ]) {
+        "access_denied"
+    } else if has(&[
+        "info_hash",
+        "info hash",
+        "missing",
+        "malformed",
+        "bad request",
+        "invalid request",
+    ]) {
+        "invalid_announce"
+    } else if has(&[
+        "overload",
+        "maintenance",
+        "try again",
+        "temporarily",
+        "unavailable",
+    ]) {
+        "temporary_error"
+    } else {
+        "other"
+    }
 }
 
 /// A snapshot of a [`MetadataLookup`].
@@ -66,6 +183,45 @@ pub struct MetadataLookupCounts {
 }
 
 impl MetadataLookup {
+    /// Best answer per tracker, including empty lists. Keep URLs and refusal text private.
+    pub fn tracker_summary(&self) -> serde_json::Value {
+        let trackers = self.trackers.lock();
+        let (mut answered, mut empty, mut refused, mut unreachable, mut addresses) =
+            (0, 0, 0, 0, 0usize);
+        let mut reasons = BTreeMap::<_, usize>::new();
+        let mut http_status = BTreeMap::<_, usize>::new();
+        let mut transports = BTreeMap::<_, usize>::new();
+        for (url, answer) in trackers.iter() {
+            let transport = match url.split_once(':').map(|v| v.0) {
+                Some("http") => "http",
+                Some("https") => "https",
+                Some("udp") => "udp",
+                _ => "other",
+            };
+            *transports.entry(transport).or_default() += 1;
+            match answer {
+                TrackerAnswer::Peers(n) => {
+                    answered += 1;
+                    if *n == 0 {
+                        empty += 1;
+                    }
+                    addresses += n;
+                }
+                TrackerAnswer::Unreachable => unreachable += 1,
+                TrackerAnswer::HttpStatus(code) => {
+                    *http_status.entry(*code).or_default() += 1;
+                }
+                TrackerAnswer::Refused(reason) => {
+                    refused += 1;
+                    *reasons.entry(refusal_category(reason)).or_default() += 1;
+                }
+            }
+        }
+        serde_json::json!({"answered":answered, "empty":empty, "refused":refused,
+            "refusal_reasons":reasons, "http_errors":http_status, "transports":transports,
+            "unreachable":unreachable, "addresses_including_duplicates":addresses})
+    }
+
     pub fn counts(&self) -> MetadataLookupCounts {
         MetadataLookupCounts {
             found: self.found.load(Ordering::Relaxed),
@@ -104,6 +260,7 @@ impl MetadataLookup {
         use tracker_comms::AnnounceOutcome as O;
         let answer = match outcome {
             O::Peers(n) => TrackerAnswer::Peers(n),
+            O::HttpStatus(code) => TrackerAnswer::HttpStatus(code),
             O::Refused(reason) => TrackerAnswer::Refused(
                 reason
                     .chars()

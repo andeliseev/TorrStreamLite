@@ -16,7 +16,7 @@ use std::{
 
 use bitvec::{order::Msb0, slice::BitSlice};
 use buffers::ByteBuf;
-use librqbit_core::lengths::ValidPieceIndex;
+use librqbit_core::lengths::{ChunkInfo, ValidPieceIndex};
 use peer_binary_protocol::Piece;
 
 use crate::{
@@ -25,7 +25,11 @@ use crate::{
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
-/// Tracks a piece currently being downloaded.
+mod blocks;
+pub(crate) use blocks::SHARE_FROM;
+
+/// Tracks a piece currently being downloaded. For shared RAM pieces the
+/// peer here is the original reserver. Block claims determine ownership.
 #[derive(Debug, Clone)]
 pub struct InflightPiece {
     pub peer: PeerHandle,
@@ -42,6 +46,11 @@ pub(crate) const RAM_STALL: Duration = Duration::from_secs(5);
 /// A piece handed to a peer by the RAM scheduler.
 #[derive(Debug, PartialEq)]
 pub(crate) enum RamAcquired {
+    Block {
+        chunk: ChunkInfo,
+        evicted_bytes: u64,
+        cancel: Option<PeerHandle>,
+    },
     /// A cache slot was reserved for it; `evicted_bytes` of older pieces left the cache.
     Reserved {
         piece: ValidPieceIndex,
@@ -100,6 +109,10 @@ impl RamWindow {
                 return Self { readers };
             }
         }
+    }
+
+    pub(crate) fn has_readers(&self) -> bool {
+        !self.readers.is_empty()
     }
 
     pub(crate) fn contains(&self, piece: u32) -> bool {
@@ -204,7 +217,7 @@ where
 /// Wraps a [`ChunkTracker`] with tracking of which pieces are currently being downloaded
 /// (in-flight) and by which peer. This ensures that:
 ///
-/// - A piece is only assigned to one peer at a time (unless stolen)
+/// - Each chunk is only assigned to one peer at a time
 /// - Pieces are properly requeued when a peer dies
 /// - State transitions maintain invariants
 pub struct PieceTracker {
@@ -213,6 +226,9 @@ pub struct PieceTracker {
     verifying: HashSet<ValidPieceIndex>,
     /// When each live peer last delivered a chunk, for the RAM stall rule.
     last_delivery: HashMap<PeerHandle, Instant>,
+    shared: HashMap<ValidPieceIndex, blocks::Plan>,
+    // Retry a failed shared hash with a single source to isolate corrupt senders.
+    retry_single: HashSet<ValidPieceIndex>,
 }
 
 impl PieceTracker {
@@ -225,6 +241,8 @@ impl PieceTracker {
             inflight: HashMap::new(),
             verifying: HashSet::new(),
             last_delivery: HashMap::new(),
+            shared: HashMap::new(),
+            retry_single: HashSet::new(),
         }
     }
 
@@ -374,6 +392,7 @@ impl PieceTracker {
 
     /// Mark piece as downloaded after successful hash verification.
     pub fn mark_piece_hash_ok(&mut self, piece: ValidPieceIndex) {
+        self.retry_single.remove(&piece);
         self.chunks.mark_piece_downloaded(piece);
     }
 
@@ -388,9 +407,11 @@ impl PieceTracker {
     }
 
     pub(crate) fn stale_ram_pieces(
-        &self,
+        &mut self,
         window: &RamWindow,
     ) -> Vec<(ValidPieceIndex, PeerHandle)> {
+        self.retry_single
+            .retain(|p| window.contains(p.get()) || self.inflight.contains_key(p));
         self.inflight
             .iter()
             .filter(|(p, _)| !window.contains(p.get()))
@@ -398,15 +419,21 @@ impl PieceTracker {
             .collect()
     }
 
-    pub(crate) fn cancel_ram_piece(&mut self, piece: ValidPieceIndex) {
+    pub(crate) fn cancel_ram_piece(
+        &mut self,
+        piece: ValidPieceIndex,
+    ) -> Option<HashSet<PeerHandle>> {
         self.inflight.remove(&piece);
+        self.retry_single.remove(&piece);
         self.chunks.mark_piece_broken_if_not_have(piece);
+        self.shared.remove(&piece).map(blocks::Plan::owners)
     }
 
     /// A separate bounded scheduling path: no background file queue and no payload
     /// allocation until storage has granted a reservation. The caller holds the live lock.
     ///
-    /// Before reserving a new piece, the peer takes over a wanted piece that's stuck with
+    /// Large pieces distribute block claims across peers. For smaller pieces,
+    /// before reserving a new piece, the peer takes over a wanted piece that's stuck with
     /// another peer: one a reader is at, from a peer 3 times slower; any other, from one 10
     /// times slower. With nothing left to reserve, any wanted piece from a peer 3 times
     /// slower. As in `acquire_piece`, but by urgency: a peer that chokes us mid-piece would
@@ -424,6 +451,9 @@ impl PieceTracker {
         peer_has: impl Fn(ValidPieceIndex) -> bool,
         can_steal: impl Fn(ValidPieceIndex) -> bool,
     ) -> Option<RamAcquired> {
+        if self.chunks.get_lengths().default_piece_length() >= blocks::SHARE_FROM {
+            return self.acquire_block(peer, window, files, storage, peer_has, can_steal);
+        }
         if let Some(stolen) =
             self.steal_ram_piece(peer, peer_avg_time, window, 10.0, &peer_has, &can_steal)
         {
@@ -435,33 +465,40 @@ impl PieceTracker {
                 peer_has(p) && !self.inflight.contains_key(&p) && !self.verifying.contains(&p)
             })
         });
-        if let Some(id) = next.and_then(|p| lengths.validate_piece_index(p)) {
-            let evicted = {
-                let (inflight, verifying) = (&self.inflight, &self.verifying);
-                let protected = |p: u32| {
-                    window.contains(p)
-                        || lengths
-                            .validate_piece_index(p)
-                            .is_some_and(|p| inflight.contains_key(&p) || verifying.contains(&p))
-                };
-                storage.reserve_ram_piece(id, &protected)
-            };
-            // None: no slot is free or evictable, for this piece or any other.
-            if let Some(evicted) = evicted {
-                let mut evicted_bytes = 0;
-                for old in evicted {
-                    if let Some(old) = lengths.validate_piece_index(old) {
-                        evicted_bytes += self.chunks.forget_ram_piece(old, files);
-                    }
-                }
-                self.reserve_piece(id, peer);
-                return Some(RamAcquired::Reserved {
-                    piece: id,
-                    evicted_bytes,
-                });
-            }
+        if let Some(piece) = next.and_then(|p| lengths.validate_piece_index(p))
+            && let Some(evicted_bytes) = self.reserve_in_ram(piece, peer, window, files, storage)
+        {
+            return Some(RamAcquired::Reserved {
+                piece,
+                evicted_bytes,
+            });
         }
         self.steal_ram_piece(peer, peer_avg_time, window, 3.0, &peer_has, &can_steal)
+    }
+
+    fn reserve_in_ram(
+        &mut self,
+        id: ValidPieceIndex,
+        peer: PeerHandle,
+        window: &RamWindow,
+        files: &FileInfos,
+        storage: &dyn crate::storage::TorrentStorage,
+    ) -> Option<u64> {
+        let lengths = *self.chunks.get_lengths();
+        let evicted = storage.reserve_ram_piece(id, &|p| {
+            window.contains(p)
+                || lengths
+                    .validate_piece_index(p)
+                    .is_some_and(|p| self.inflight.contains_key(&p) || self.verifying.contains(&p))
+        })?;
+        let mut bytes = 0;
+        for old in evicted {
+            if let Some(old) = lengths.validate_piece_index(old) {
+                bytes += self.chunks.forget_ram_piece(old, files);
+            }
+        }
+        self.reserve_piece(id, peer);
+        Some(bytes)
     }
 
     /// The first wanted piece that's waiting for a peer: no peer has it, or the one that
@@ -470,6 +507,9 @@ impl PieceTracker {
         let lengths = *self.chunks.get_lengths();
         window.first(self.chunks.get_have_pieces().as_slice(), |p| {
             lengths.validate_piece_index(p).is_some_and(|p| {
+                if let Some(plan) = self.shared.get(&p) {
+                    return plan.waiting(&self.last_delivery);
+                }
                 !self.verifying.contains(&p)
                     && self
                         .inflight
@@ -481,6 +521,9 @@ impl PieceTracker {
 
     pub(crate) fn stalled_owner(&self, piece: u32) -> Option<PeerHandle> {
         let id = self.chunks.get_lengths().validate_piece_index(piece)?;
+        if let Some(plan) = self.shared.get(&id) {
+            return plan.stalled(&self.last_delivery);
+        }
         let info = self.inflight.get(&id)?;
         (self.last_heard(info).elapsed() >= RAM_STALL).then_some(info.peer)
     }
@@ -511,7 +554,7 @@ impl PieceTracker {
         let (_, piece) = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer != peer)
+            .filter(|(p, info)| info.peer != peer && !self.shared.contains_key(*p))
             .filter_map(|(&p, info)| {
                 let rank = window.rank(p.get())?;
                 let limit = if rank == 0 { urgent_after } else { slow_after };
@@ -534,11 +577,14 @@ impl PieceTracker {
     /// Moves all pieces owned by the peer from IN_FLIGHT back to QUEUED.
     /// Returns the number of pieces released.
     pub fn release_pieces_owned_by(&mut self, peer: PeerHandle) -> usize {
+        for plan in self.shared.values_mut() {
+            plan.release(peer);
+        }
         // Collect pieces to release (can't modify while iterating)
         let pieces_to_release: Vec<_> = self
             .inflight
             .iter()
-            .filter(|(_, info)| info.peer == peer)
+            .filter(|(p, info)| info.peer == peer && !self.shared.contains_key(*p))
             .map(|(p, _)| *p)
             .collect();
 

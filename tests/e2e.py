@@ -63,7 +63,7 @@ def recv_exact(sock, n):
     return bytes(out)
 
 class Swarm:
-    def __init__(self, size_mib, corrupt=False, source=None, stalling_peer=False, peers=1, peer_mbps=0, metadata_delay=0, idle_kick=0, choke_before_kick=False, choked_peers=0, piece_size=PIECE):
+    def __init__(self, size_mib, corrupt=False, source=None, stalling_peer=False, peers=1, peer_mbps=0, metadata_delay=0, idle_kick=0, choke_before_kick=False, choked_peers=0, piece_size=PIECE, unchoke_delay=0):
         self.source = Path(source) if source else None
         self.metadata_delay = metadata_delay  # seconds before each answer to a magnet link's metadata request
         self.prefix = 0 if source else piece_size + 123
@@ -79,11 +79,12 @@ class Swarm:
         self.serving_ports = []
         self.reject_handshakes = 0
         self.stall_handshakes = 0
+        self.pex = {}  # local peer port -> advertised additions and removals
+        self.tracker_replies = {}  # path -> simulated HTTP error or failure reason
         # Seconds after which a peer closes a connection that's interested, unchoked and asks for
         # nothing, as qBittorrent's engine does after 60 (libtorrent's timed_out_no_request);
         # 0 for never. `connections` and `kicked` count what the serving peers accepted and closed.
         self.idle_kick = idle_kick; self.connections = 0; self.kicked = 0
-        rate = peer_mbps*1_000_000/8  # bytes per second per connection, 0 for no limit
         count=len(self.hashes)//20
         bits=bytearray([255]*((count+7)//8))
         if count%8: bits[-1]=(255 << (8-count%8))&255
@@ -94,6 +95,7 @@ class Swarm:
                 # minutes, this one 12 s, less than the paused-player check waits, which so
                 # also checks the engine's keep-alives.
                 s=self.request; s.settimeout(12)
+                rate = getattr(self.server, 'mbps', peer_mbps)*1_000_000/8  # zero for no limit
                 def send(data): s.sendall(struct.pack('!I',len(data))+data)
                 interested=False; asked=time.monotonic()
                 def recv_exact(s,n):
@@ -125,7 +127,10 @@ class Swarm:
                         s.recv(1)  # accept TCP but never return the handshake
                         return
                     s.sendall(b'\x13BitTorrent protocol'+b'\0\0\0\0\0\x10\0\0'+swarm.info_hash+b'-PY0001-123456789012')
-                    send(b'\x05'+bits); send(b'\x01')
+                    send(b'\x05'+bits)
+                    if unchoke_delay:
+                        time.sleep(unchoke_delay)
+                    send(b'\x01')
                     send(b'\x14\x00'+bencode({b'm':{b'ut_metadata':1},b'metadata_size':len(swarm.info),b'reqq':16}))
                     meta_id=1; ready=time.monotonic()
                     while True:
@@ -153,7 +158,11 @@ class Swarm:
                             send(b'\x07'+struct.pack('!II',piece,off)+data)
                         elif msg[0]==20:
                             value, used=bdecode(msg[2:])
-                            if msg[1]==0: meta_id=value.get(b'm',{}).get(b'ut_metadata',1)
+                            if msg[1]==0:
+                                meta_id=value.get(b'm',{}).get(b'ut_metadata',1)
+                                pex_id=value.get(b'm',{}).get(b'ut_pex')
+                                pex=swarm.pex.get(self.server.server_address[1])
+                                if pex and pex_id: send(bytes([20,pex_id])+bencode(pex))
                             elif value.get(b'msg_type')==0:
                                 time.sleep(swarm.metadata_delay)
                                 i=value[b'piece']; part=swarm.info[i*BLOCK:(i+1)*BLOCK]
@@ -194,7 +203,13 @@ class Swarm:
         class Tracker(http.server.BaseHTTPRequestHandler):
             def log_message(self,*args): pass
             def do_GET(self):
-                if self.path.startswith('/file.torrent'):
+                reply=swarm.tracker_replies.get(urllib.parse.urlsplit(self.path).path)
+                if isinstance(reply,int):
+                    self.send_error(reply)
+                    return
+                if reply is not None:
+                    data=bencode({b'failure reason':reply})
+                elif self.path.startswith('/file.torrent'):
                     data=swarm.torrent
                 elif swarm.unregistered:
                     data=bencode({b'failure reason':b'Torrent not registered'})

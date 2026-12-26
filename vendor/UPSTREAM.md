@@ -8,6 +8,7 @@ License: Apache-2.0, retained at `rqbit/LICENSE`. Source authorship and package 
 
 Local changes supporting bounded RAM streaming:
 
+- `piece_tracker/blocks.rs`, `piece_tracker.rs`, `torrent_state/live/{mod,peer/mod,peer_report}.rs` let peers share distinct blocks of RAM pieces of 8 MiB or more, adjust each request window to observed delivery intervals, reassign overdue requests, preserve received blocks on disconnect, retry failed shared hashes from one source and report per-load counters.
 - `storage/mod.rs`: opt-in cache-slot, pre-request reservation (with a check for protected pieces, not a list), and release hooks, including forwarding through boxed storage.
 - `torrent_state/initializing.rs`: ephemeral storage starts with an empty bitfield without scanning nonexistent files.
 - `piece_tracker.rs`: demand-only acquisition with no cap on pieces in flight (the readers' window bounds them), explicit verifying state, safe reservation/cancellation, no whole-file queue in RAM mode; the readers' window as one range per reader, with the next missing piece found in the HAVE bits; a wanted piece moves to another peer when its peer sent none of it for 5 s or is much slower (3x for the piece a reader is at), like upstream's steals but by readers' urgency; a stall is judged by the owner's last chunk of any piece, and a piece taken over doesn't count toward the new owner's average.
@@ -29,6 +30,15 @@ Local changes supporting bounded RAM streaming:
 - `torrent_state/live/{mod.rs,peer/mod.rs,recovery.rs}`: when a connection slot opens, prefer queued peers with verified deliveries and lower piece times. Serialize RAM candidate admission across discovery sources. On a blocked RAM read, retire an unresponsive connection if normal takeovers did not work. Track useful data separately from control traffic. Limit extra discovery to short, non-announcing DHT lookups on public torrents with DHT enabled.
 - `piece_tracker.rs`, `torrent_state/streaming.rs`: expose stalled ownership and blocked readers to the RAM scheduler. Report contiguous verified bytes from a file-relative read position with a caller-provided limit.
 - `torrent_state/live/{mod.rs,peer/mod.rs}`: resume standby peers when a held HTTP response starts moving again. For outgoing RAM connections the connect timeout covers setup through the first bitfield or Have. One verified piece earns one early retry after a transport failure, including a refused or silent handshake.
+- `torrent_state/live/recovery.rs` gives a late peer its own read timeout from connection or last delivered chunk when no replacement is queued. A long wait for the missing piece cannot exhaust the new peer's allowance.
+
+- `piece_tracker.rs` and `torrent_state/live/mod.rs` keep existing RAM reservations during the first second without readers. A new reader immediately restores normal window pruning.
+- `torrent_state/live/recovery.rs` accepts a low-buffer signal for earlier bounded DHT discovery with free slots. The ordinary blocked-reader lookup remains available with a full pool. Both triggers use one cooldown and the existing public-torrent restrictions.
+- `dht_utils.rs` and `torrent_state/live/{mod.rs,peer_report.rs}` expose aggregate tracker answers, candidate pool states, outgoing connection stages and failure reasons, extra discovery and cancelled reservations. In RAM mode zero-port addresses and IPv6 addresses on IPv4-only sessions are rejected before reaching the candidate table.
+
+- `dht/src/dht.rs` and `torrent_state/live/recovery.rs` rotate the roots of extra DHT lookups within a bounded set. Recovery examines up to 256 replies while admitting at most 32 new addresses. The regular DHT stream keeps its existing roots.
+- `torrent_state/live/{mod.rs,peer_report.rs}` count TCP results by address family and port group, distinguish local socket failures, and consume only PEX additions for RAM streaming.
+- `tracker_comms/src/tracker_comms.rs` and `dht_utils.rs` separate HTTP status codes from BitTorrent refusals and count failed UDP tracker resolution. Diagnostics return fixed reason categories and transport counts.
 
 A test fix: in `tests/fake_peer.rs`, `test_fake_peer_downloads_a_block_from_a_seeder` waits for the seeder's upload counter. The seeder updates it when its write returns, which can be after the peer has read the block, so the test failed now and then on Linux.
 

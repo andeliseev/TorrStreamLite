@@ -103,8 +103,52 @@ impl Stream {
     }
 }
 
+// One sample per watchdog tick. Ignore startup bursts and never combine
+// two HTTP ranges, even if a seek keeps the same torrent open.
+#[derive(Default)]
+struct BufferMonitor {
+    id: Option<u64>,
+    samples: VecDeque<(Instant, u64, u64)>,
+}
+
+impl BufferMonitor {
+    fn draining(
+        &mut self,
+        now: Instant,
+        id: u64,
+        position: u64,
+        verified: u64,
+        ready: u64,
+    ) -> bool {
+        if self.id != Some(id)
+            || self
+                .samples
+                .back()
+                .is_some_and(|(t, _, _)| now.duration_since(*t) > SLOW)
+        {
+            self.samples.clear();
+            self.id = Some(id);
+        }
+        if self.samples.len() == 9 {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((now, position, verified));
+        let Some(&(at, start, downloaded)) = self.samples.front() else {
+            return false;
+        };
+        let duration = now.duration_since(at);
+        let consumed = position.saturating_sub(start);
+        // Only ask for more peers when verified throughput falls behind
+        // and the contiguous buffer covers less than 20 seconds of reads.
+        duration >= Duration::from_secs(6)
+            && consumed > verified.saturating_sub(downloaded)
+            && (ready as u128 * duration.as_millis()) < u128::from(consumed) * 20_000
+    }
+}
+
 #[derive(Default)]
 pub struct Playback {
+    monitor: BufferMonitor,
     pub history: History,
     streams: Vec<Stream>,
     peers_online: Option<bool>,
@@ -193,6 +237,31 @@ impl Playback {
         self.counts = counts;
     }
 
+    // Called even with the control page closed. Cache fullness alone says
+    // nothing about the next byte after a seek or an out-of-order download.
+    pub fn needs_peers(&mut self, torrent: &ManagedTorrent, verified: u64) -> bool {
+        let Some(s) = self.primary() else {
+            self.monitor = BufferMonitor::default();
+            return false;
+        };
+        let remaining = s.end - s.position;
+        let ready = torrent
+            .ready_bytes(s.file, s.position, remaining)
+            .unwrap_or(0);
+        let (id, position, waiting, sending) = (s.id, s.position, s.changed.elapsed(), s.sending);
+        if waiting >= PLAYER_PAUSE {
+            self.monitor = BufferMonitor::default();
+        }
+        if remaining == ready || (sending && waiting >= SLOW) {
+            return false;
+        }
+        if !sending && waiting >= Duration::from_secs(4) && ready == 0 {
+            return true;
+        }
+        self.monitor
+            .draining(Instant::now(), id, position, verified, ready)
+    }
+
     fn primary(&self) -> Option<&Stream> {
         // A short probe of an index at the end of a movie shouldn't replace
         // the main stream in the display. For equal lengths prefer the latest.
@@ -272,6 +341,21 @@ mod tests {
         assert!(!p.has_other_player(other));
         p.close(2, "Closed");
         assert!(!p.has_other_player(TV));
+    }
+
+    #[test]
+    fn only_a_short_draining_buffer_requests_early_discovery() {
+        let mut monitor = BufferMonitor::default();
+        let now = Instant::now();
+        for n in 0..6 {
+            assert!(!monitor.draining(now + Duration::from_secs(n), 1, n * 100, n * 40, 1000));
+        }
+        assert!(monitor.draining(now + Duration::from_secs(6), 1, 600, 240, 1000));
+        assert!(!monitor.draining(now + Duration::from_secs(7), 1, 700, 280, 3000));
+        assert!(!monitor.draining(now + Duration::from_secs(8), 1, 800, 900, 100));
+        assert!(!monitor.draining(now + Duration::from_secs(9), 2, 5000, 900, 100));
+        assert!(!monitor.draining(now + Duration::from_secs(20), 2, 9000, 900, 100));
+        assert_eq!(monitor.samples.len(), 1);
     }
 
     #[test]

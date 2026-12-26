@@ -204,7 +204,12 @@ pub struct RequestPeersStream {
 }
 
 impl RequestPeersStream {
-    fn new(dht: Arc<DhtState>, info_hash: Id20, announce_port: Option<u16>) -> Self {
+    fn new(
+        dht: Arc<DhtState>,
+        info_hash: Id20,
+        announce_port: Option<u16>,
+        root_offset: usize,
+    ) -> Self {
         let (peer_tx, peer_rx) = unbounded_channel();
         let make = |is_v4: bool, dht: Arc<DhtState>, peer_tx: UnboundedSender<SocketAddr>| {
             let (node_tx, node_rx) = unbounded_channel();
@@ -225,7 +230,7 @@ impl RequestPeersStream {
                     announce_port,
                 },
             });
-            rp.request_peers_forever(node_rx, is_v4)
+            rp.request_peers_forever(node_rx, is_v4, root_offset)
         };
 
         let v4 = make(true, dht.clone(), peer_tx.clone());
@@ -340,6 +345,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
         self: &Arc<Self>,
         mut node_rx: tokio::sync::mpsc::UnboundedReceiver<(Option<Id20>, SocketAddr, usize)>,
         is_v4: bool,
+        root_offset: usize,
     ) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         spawn(
@@ -353,7 +359,7 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
                         let mut iteration = 0;
                         loop {
                             trace!("iteration {}", iteration);
-                            let sleep = match this.get_peers_root(is_v4) {
+                            let sleep = match this.get_peers_root(is_v4, root_offset) {
                                 Ok(0) => Duration::from_secs(1),
                                 Ok(n) if n < 8 => REQUERY_INTERVAL / 8 * (n as u32),
                                 Ok(_) => REQUERY_INTERVAL,
@@ -390,17 +396,32 @@ impl RecursiveRequest<RecursiveRequestCallbacksGetPeers> {
         )
     }
 
-    fn get_peers_root(&self, is_v4: bool) -> crate::Result<usize> {
+    fn get_peers_root(&self, is_v4: bool, root_offset: usize) -> crate::Result<usize> {
         let mut count = 0;
         let table = if is_v4 {
             &self.dht.routing_table_v4
         } else {
             &self.dht.routing_table_v6
         };
-        for (id, addr) in table
-            .read()
-            .sorted_by_distance_from(self.info_hash, now())
+        let table = table.read();
+        let at = now();
+        let roots = table.sorted_by_distance_from(self.info_hash, at);
+        // The regular search always starts at the nearest eight. A recovery
+        // search takes a different group when possible. Keep the same fanout
+        // and never skip healthy nodes in favour of known bad ones.
+        let offset = if root_offset == 0 {
+            0
+        } else {
+            let usable = roots
+                .iter()
+                .take(32)
+                .take_while(|n| !matches!(n.status(at), NodeStatus::Bad))
+                .count();
+            root_offset.min(usable.saturating_sub(8))
+        };
+        for (id, addr) in roots
             .iter()
+            .skip(offset)
             .map(|n| (n.id(), n.addr()))
             .take(8)
         {
@@ -1378,7 +1399,17 @@ impl DhtState {
         info_hash: Id20,
         announce_port: Option<u16>,
     ) -> RequestPeersStream {
-        RequestPeersStream::new(self.clone(), info_hash, announce_port)
+        RequestPeersStream::new(self.clone(), info_hash, announce_port, 0)
+    }
+
+    /// Alternate starting nodes for a short, non-announcing recovery lookup.
+    pub fn get_peers_for_recovery(
+        self: &Arc<Self>,
+        info_hash: Id20,
+        round: u64,
+    ) -> RequestPeersStream {
+        let offset = 8 * (1 + (round % 3) as usize);
+        RequestPeersStream::new(self.clone(), info_hash, None, offset)
     }
 
     pub fn listen_addr(&self) -> SocketAddr {

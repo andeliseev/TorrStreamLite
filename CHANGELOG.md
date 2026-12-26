@@ -4,6 +4,13 @@ What changed in each version of TorrStream Lite. The newest is at the top; each 
 
 ## Unreleased
 
+- Movies with torrent pieces of 8 MiB or more can start sooner and buffer less. Several peers can now supply different parts of the same piece. The default cache stays at 96 MiB.
+- When playback is slow to start or the buffer runs low, the server looks further for new peers and gives late connections time to start sending video.
+- If a TV quickly retries the same range, the server can reuse blocks it already downloaded.
+- Peer diagnostics now distinguish tracker refusals, HTTP errors and failed connections, and show how often peers help finish a piece.
+
+**Known issue.** After a long pause, Lampa can still skip to the next episode if the TV connection closes and the player never requests the current episode again.
+
 ## 0.2.14 (2026-12-26)
 
 - Opening a different torrent in Lampa on a second TV no longer interrupts a playing or paused stream on the first TV. To switch to a different torrent on the second TV, close the first player or press **Stop** on the server page.

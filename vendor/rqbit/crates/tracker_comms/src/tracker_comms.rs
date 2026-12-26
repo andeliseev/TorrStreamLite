@@ -84,6 +84,8 @@ pub enum AnnounceOutcome<'a> {
     Peers(usize),
     /// The tracker answered with its reason for refusing, like "Torrent not registered".
     Refused(&'a str),
+    /// An HTTP error status, distinct from a BitTorrent failure reason.
+    HttpStatus(u16),
     /// The tracker couldn't be reached, or its answer couldn't be read.
     Unreachable,
 }
@@ -303,7 +305,11 @@ impl TrackerComms {
             tracker_url,
             match e.downcast_ref::<Refused>() {
                 Some(r) => AnnounceOutcome::Refused(&r.0),
-                None => AnnounceOutcome::Unreachable,
+                None => e
+                    .downcast_ref::<reqwest::Error>()
+                    .and_then(|e| e.status())
+                    .map(|code| AnnounceOutcome::HttpStatus(code.as_u16()))
+                    .unwrap_or(AnnounceOutcome::Unreachable),
             },
         );
     }
@@ -338,7 +344,13 @@ impl TrackerComms {
         }
         url.set_query(Some(&queries));
 
-        let response: reqwest::Response = self.reqwest_client.get(url).send().await?;
+        let response = self
+            .reqwest_client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()
+            .map_err(|e| e.without_url())?;
         if !response.status().is_success() {
             anyhow::bail!("tracker responded with {:?}", response.status());
         }
@@ -406,7 +418,10 @@ impl TrackerComms {
                     .with_max_delay(Duration::from_secs(60))
                     .with_jitter(),
             )
-            .notify(|err, retry| debug!(retry_in=?retry, "error resolving tracker: {err:#}"))
+            .notify(|err, retry| {
+                self.stats.on_announce(&url, AnnounceOutcome::Unreachable);
+                debug!(retry_in=?retry, "error resolving tracker: {err:#}");
+            })
             .await
             .context("this shouldn't happen: failed resolving tracker addrs")?;
 

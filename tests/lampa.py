@@ -226,6 +226,9 @@ def main():
             assert status['cache']['allocated_bytes'] == 0 and status['torrent'] is None
             diagnostics = api('/api/peers', origin=base)
             assert diagnostics['peers'] == [] and diagnostics['session'] is None
+            saved = diagnostics['discovery']
+            assert saved['active'] is False and saved['counts']['handshakes'] >= 1, saved
+            assert all(s not in json.dumps(saved) for s in (hash_value, 'movie.mkv', '127.0.0.1', torrent_url))
             events = diagnostics['events']
             assert 1 < len(events) <= 32 and events[0]['message'] == 'Torrent dropped'
             assert all(set(event) == {'age_seconds', 'message'} for event in events)
@@ -244,6 +247,7 @@ def main():
             api('/torrents', {'action': 'drop', 'hash': hash_value})
             api('/torrents', {'action': 'rem', 'hash': hash_value})
             assert api('/api/peers', origin=base)['events'] == []
+            assert api('/api/peers', origin=base)['discovery'] is None
             # With no remembered URL and DHT disabled a bare hash can't load.
             error(400, stream + '&play')
             assert api('/api/status', origin=base)['torrent'] is None
