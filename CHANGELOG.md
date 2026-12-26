@@ -4,6 +4,8 @@ What changed in each version of TorrStream Lite. The newest is at the top; each 
 
 ## Unreleased
 
+## 0.2.14 (2026-12-26)
+
 - Opening a different torrent in Lampa on a second TV no longer interrupts a playing or paused stream on the first TV. To switch to a different torrent on the second TV, close the first player or press **Stop** on the server page.
 - After a long pause, TorrStream Lite reconnects to peers while the TV still has buffered video. If a previously working peer refuses the connection or goes silent, the server retries sooner. This can prevent Lampa from skipping to the next episode.
 - Short gaps between the TV's normal reads no longer fill **Recent playback** and hide what happened during a pause.
