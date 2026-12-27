@@ -4,7 +4,7 @@
 use super::*;
 use crate::storage::TorrentStorage;
 
-pub(crate) const SHARE_FROM: u32 = 8 * 1024 * 1024;
+pub(crate) const SHARE_FROM: u32 = 4 * 1024 * 1024;
 const RESCUE_AFTER: Duration = Duration::from_secs(1);
 
 struct Claim {

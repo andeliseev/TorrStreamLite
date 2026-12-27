@@ -29,7 +29,8 @@ p.add_argument('--peer-mbps', type=float, default=8, help='speed limit of each p
 p.add_argument('--idle-kick', type=float, default=3, help='seconds a peer lets an idle connection live')
 p.add_argument('--pause', type=float, default=30, help='seconds the player stays paused')
 p.add_argument('--router-pause', type=int, help='only run the 96 MiB cache test, pausing for this many seconds (at least 15)')
-p.add_argument('--large-pieces', action='store_true', help='test 8 MiB pieces and uneven peer rates with a 96 MiB cache')
+p.add_argument('--large-pieces', type=int, nargs='?', const=8, choices=(4, 8),
+               help='test shared pieces of 4 or 8 MiB (default 8) with a 96 MiB cache')
 p.add_argument('--idle-seconds', type=int, default=10, help='idle timeout for the held player (router default 300)')
 p.add_argument('--report', default='test-results/pause.json')
 args = p.parse_args()
@@ -114,10 +115,10 @@ def discovery(request):
         return json.load(r)['discovery']
 
 if args.large_pieces and args.router_pause is None:
-    # 96 Mbps aggregate. A 1 Mbps peer would take 67 s to complete a piece
+    # 96 Mbps aggregate. A 1 Mbps peer would take 34 or 67 s to complete a piece
     # on its own. Read well past the end of the 96 MiB cache at 80 Mbps.
     rates = [1, 2, 3, 4, 5, 8, 11, 14, 20, 28]
-    piece = 8 << 20
+    piece = args.large_pieces << 20
     length = 312 << 20
     swarm = Swarm(472, peers=len(rates), piece_size=piece)
     for peer, rate in zip(swarm.serving, rates):
@@ -146,7 +147,8 @@ if args.large_pieces and args.router_pause is None:
             result = dict(startup=start-begin, mbps=length*8/elapsed/1e6, longest_wait=max(waits),
                           stalls=sum(w > .5 for w in waits), cache=cache, counts=counts)
             report.write_text(json.dumps(result, indent=2)+'\n')
-            assert cache['slots'] == 12 and cache['peak_reserved_bytes'] <= 96 << 20 and cache['evictions']
+            assert cache['piece_bytes'] == piece and cache['slots'] == 96 // args.large_pieces
+            assert cache['peak_reserved_bytes'] <= 96 << 20 and cache['evictions']
             assert counts['shared_verified_pieces'] >= length // piece and not counts['shared_hash_retries']
             assert result['mbps'] > 77 and result['stalls'] == 0 and result['startup'] < 3, result
             mark(f"312 MiB at {result['mbps']:.2f} Mbps, longest wait {max(waits):.3f} s, "
@@ -204,7 +206,7 @@ if args.large_pieces and args.router_pause is None:
 if args.router_pause is not None:
     if args.router_pause < 15:
         p.error('--router-pause requires at least 15 seconds')
-    piece_mib = 8 if args.large_pieces else 4
+    piece_mib = args.large_pieces or 4
     swarm = Swarm(256, peers=12, peer_mbps=40, piece_size=piece_mib << 20,
                   idle_kick=min(60, args.router_pause // 3), choke_before_kick=True)
     with server(swarm, 'router', idle_seconds=300, cache_mib=96) as request:
@@ -214,8 +216,7 @@ if args.router_pause is not None:
             t = status(request)['torrent']
             assert t['active_readers'] == 1 and t['standby_peers'] == 12, t
             assert t['playback']['state'] == 'waiting_for_player' and t['playback']['ready_bytes'] > 80 << 20, t
-            if args.large_pieces:
-                assert discovery(request)['counts']['shared_verified_pieces'] > 0
+            assert discovery(request)['counts']['shared_verified_pieces'] > 0
             assert swarm.connections == swarm.kicked == 12
             swarm.reject_handshakes = 12
             longest = read(swarm, held, 4 << 20, 180 << 20)
@@ -227,6 +228,19 @@ if args.router_pause is not None:
     report.write_text(json.dumps({'passed': passed, 'pause_seconds': args.router_pause, 'piece_mib': piece_mib,
                                   'longest_wait_seconds': longest}, indent=2) + '\n')
     raise SystemExit
+
+# Exercise both sides of the sharing threshold in the regular release checks.
+# Limit peer speed so several peers can contribute before a piece finishes.
+for piece_mib in (2, 4):
+    swarm = Swarm(32, peers=3, peer_mbps=24, piece_size=piece_mib << 20)
+    with server(swarm, f'sharing-{piece_mib}', cache_mib=96) as request:
+        wait_for(lambda: status(request)['torrent']['active_peers'] == 3, 6, 'Missing peer')
+        with play(request, swarm) as response:
+            read(swarm, response, 0, 8 << 20)
+            counts = discovery(request)['counts']
+            assert (counts['shared_verified_pieces'] > 0) == (piece_mib == 4), counts
+            assert not counts['shared_hash_retries']
+mark('peers share 4 MiB pieces and still download 2 MiB pieces individually')
 
 # The tracker knows only the first peer. Its PEX message adds the second
 # and reports losing the third. The third must never enter the candidate pool.
@@ -250,12 +264,13 @@ swarm.torrent = bencode(meta)
 with server(swarm, 'tracker-reasons') as request:
     with play(request, swarm) as held:
         read(swarm, held, 0, PIECE)
-        wait_for(lambda: swarm.connections >= 2 and discovery(request)['trackers']['refused'] == 4,
+        # The HTTP 403 can arrive after all four BitTorrent refusals.
+        wait_for(lambda: swarm.connections >= 2 and discovery(request)['trackers']['transports'] == {'http': 6},
                  6, 'Did not receive all tracker and PEX replies')
         summary = discovery(request)
         trackers = summary['trackers']
         assert trackers['answered'] == 1 and trackers['http_errors'] == {'403': 1}, trackers
-        assert trackers['transports'] == {'http': 6}, trackers
+        assert trackers['refused'] == 4, trackers
         assert trackers['refusal_reasons'] == {
             'torrent_not_registered': 1, 'passkey_or_token': 1, 'rate_limited': 1, 'other': 1}, trackers
         assert all(text not in json.dumps(summary) for text in

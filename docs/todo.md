@@ -24,7 +24,7 @@ Nothing here is committed to; it's a list of things noticed so far. Rough priori
 - [ ] Reserving a slot zeroes the whole piece (up to 32 MiB) under the engine's lock, and each eviction walks every file to update per-file counters
 - [ ] Eviction still looks at every cached piece to find the oldest one it may drop: 6,144 of them with 16 KiB pieces. It's no longer the limit (143 MiB/s, with 3.5 s of server CPU for 384 MiB on an Apple Silicon Mac), so only the router might need better
 - [ ] Check whether Lampa can retry the current episode at the player's saved time after a connection reset during a long pause. In a router test, the next request opened the following episode even with verified video ready. Keep deliberate episode changes and normal end-of-file handling intact.
-- [ ] Keep completed blocks when a peer disconnects mid-piece on torrents with pieces smaller than 8 MiB. Shared pieces already keep those blocks.
+- [ ] Keep completed blocks when a peer disconnects mid-piece on torrents with pieces smaller than 4 MiB. Shared pieces already keep those blocks.
 - [ ] Check the 16-request limit on high-latency connections. Shared pieces adjust the request count to the peer's rate within that limit, which still caps each peer at 256 KiB per round trip.
 - [ ] A seek doesn't retry peers that are waiting out their reconnect backoff (10 s, then a minute, then six) after a real disconnect
 - [ ] A peer that keeps us choked is dropped after 15 s and then backs off for longer each time, so a busy seeder's next free upload slot is mostly missed (on the router one such peer was connected four times for 32 KiB). While no other peer waits for its place among the 20, staying connected costs nothing

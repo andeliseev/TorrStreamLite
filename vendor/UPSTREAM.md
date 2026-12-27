@@ -8,7 +8,7 @@ License: Apache-2.0, retained at `rqbit/LICENSE`. Source authorship and package 
 
 Local changes supporting bounded RAM streaming:
 
-- `piece_tracker/blocks.rs`, `piece_tracker.rs`, `torrent_state/live/{mod,peer/mod,peer_report}.rs` let peers share distinct blocks of RAM pieces of 8 MiB or more, adjust each request window to observed delivery intervals, reassign overdue requests, preserve received blocks on disconnect, retry failed shared hashes from one source and report per-load counters.
+- `piece_tracker/blocks.rs`, `piece_tracker.rs`, `torrent_state/live/{mod,peer/mod,peer_report}.rs` let peers share distinct blocks of RAM pieces of 4 MiB or more, adjust each request window to observed delivery intervals, reassign overdue requests, preserve received blocks on disconnect, retry failed shared hashes from one source and report per-load counters.
 - `storage/mod.rs`: opt-in cache-slot, pre-request reservation (with a check for protected pieces, not a list), and release hooks, including forwarding through boxed storage.
 - `torrent_state/initializing.rs`: ephemeral storage starts with an empty bitfield without scanning nonexistent files.
 - `piece_tracker.rs`: demand-only acquisition with no cap on pieces in flight (the readers' window bounds them), explicit verifying state, safe reservation/cancellation, no whole-file queue in RAM mode; the readers' window as one range per reader, with the next missing piece found in the HAVE bits; a wanted piece moves to another peer when its peer sent none of it for 5 s or is much slower (3x for the piece a reader is at), like upstream's steals but by readers' urgency; a stall is judged by the owner's last chunk of any piece, and a piece taken over doesn't count toward the new owner's average.
