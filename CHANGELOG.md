@@ -4,6 +4,8 @@ What changed in each version of TorrStream Lite. The newest is at the top; each 
 
 ## Unreleased
 
+## 0.2.17 (2026-12-27)
+
 - Movies with 2 MiB torrent pieces can start sooner and buffer less when peer speeds vary. Several peers can now finish the same piece together and keep the parts already downloaded if one peer disconnects. The default cache stays at 96 MiB.
 
 **Known issue.** Lampa can still skip to the next episode after a long pause if the TV disconnects and never requests the current episode again.
