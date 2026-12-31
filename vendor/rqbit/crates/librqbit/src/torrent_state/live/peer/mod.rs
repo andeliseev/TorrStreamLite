@@ -34,8 +34,15 @@ pub(crate) struct Peer {
     /// When we last started connecting, cleared once this connection delivered a piece.
     last_connect: Option<Instant>,
     verified: bool,
-    /// One short retry for a transport failure, renewed only by verified data.
-    retry_available: bool,
+    /// Renewed only by verified data, never by a successful handshake alone.
+    retry: Retry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Retry {
+    Fast,
+    IfBlocked,
+    Normal,
 }
 
 impl Peer {
@@ -57,7 +64,7 @@ impl Peer {
             outgoing_address: None,
             last_connect: None,
             verified: false,
-            retry_available: false,
+            retry: Retry::Normal,
         }
     }
 
@@ -69,19 +76,27 @@ impl Peer {
             state: Default::default(),
             last_connect: None,
             verified: false,
-            retry_available: false,
+            retry: Retry::Normal,
         }
     }
 
     pub(crate) fn on_verified_piece(&mut self) {
         self.verified = true;
-        self.retry_available = true;
+        self.retry = Retry::Fast;
         self.stats.reset_backoff();
         self.last_connect = None;
     }
 
-    pub(crate) fn take_retry(&mut self) -> bool {
-        std::mem::take(&mut self.retry_available)
+    pub(super) fn take_retry(&mut self, transport_failure: bool) -> Retry {
+        let retry = self.retry;
+        self.retry = Retry::Normal;
+        if !transport_failure {
+            return Retry::Normal;
+        }
+        if retry == Retry::Fast {
+            self.retry = Retry::IfBlocked;
+        }
+        retry
     }
 
     pub(crate) fn verified_on_connection(&self) -> bool {
@@ -499,13 +514,19 @@ mod tests {
     #[test]
     fn reconnecting_alone_never_earns_another_short_retry() {
         let mut peer = Peer::new_with_outgoing_address("127.0.0.1:1234".parse().unwrap());
-        assert!(!peer.take_retry());
+        assert_eq!(peer.take_retry(true), Retry::Normal);
         peer.on_verified_piece();
         peer.last_connect = Some(Instant::now());
-        assert!(peer.take_retry());
+        assert_eq!(peer.take_retry(true), Retry::Fast);
         peer.stats.reset_backoff();
-        assert!(!peer.take_retry());
+        assert_eq!(peer.take_retry(true), Retry::IfBlocked);
+        assert_eq!(peer.take_retry(true), Retry::Normal);
         peer.on_verified_piece();
-        assert!(peer.take_retry());
+        assert_eq!(peer.take_retry(true), Retry::Fast);
+        assert_eq!(peer.take_retry(false), Retry::Normal);
+        assert_eq!(peer.take_retry(true), Retry::Normal);
+        peer.on_verified_piece();
+        assert_eq!(peer.take_retry(false), Retry::Normal);
+        assert_eq!(peer.take_retry(true), Retry::Normal);
     }
 }

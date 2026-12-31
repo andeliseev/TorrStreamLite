@@ -329,6 +329,9 @@ with contextlib.ExitStack() as stack:
             assert observed['counts']['setup_failures'] == {
                 'tcp_refused': 1, 'wrong_torrent': 1, 'availability_timeout': 1}, observed
             assert observed['pool']['delivered_verified'] == 1, observed
+            assert observed['utp_fallback'] and observed['pool']['connected_tcp'] == 1
+            assert observed['counts']['tcp_and_utp_failed'] == 1, observed
+            assert not observed['counts']['fast_retries']
             assert observed['pool']['backoff'] == 3, observed
             group = observed['counts']['network']['ipv4_other']
             assert group == {'attempts': 4, 'first_attempts': 4, 'connected': 3,
@@ -383,36 +386,44 @@ with server(swarm, 'range-retry', cache_mib=96) as request:
     assert discovery(request)['counts']['cancelled_piece_requests']['no_readers'] >= 1
     mark('a same-range retry keeps partial blocks and releases abandoned requests')
 
-# After a long pause the peer may no longer accept the first connection.
+# After a long pause the peer may reject more than one reconnect.
 # A normal 10–20 s backoff already exceeds the TV's read timeout.
 retry_waits = {}
-for failure in ('refused', 'silent'):
-    swarm = Swarm(48, idle_kick=2, choke_before_kick=True)
-    with server(swarm, failure + '-reconnect') as request:
+for failure in ('refused', 'silent', 'twice'):
+    router = failure == 'twice'
+    refusals = 2 if router else 1
+    swarm = Swarm(256 if router else 48, idle_kick=2, choke_before_kick=True,
+                  piece_size=8 * PIECE if router else PIECE)
+    with server(swarm, failure + '-reconnect', cache_mib=96 if router else CACHE_MIB) as request:
         with play(request, swarm) as held:
             read(swarm, held, 0, PIECE)
             wait_for(lambda: status(request)['torrent']['standby_peers'] == 1, 8,
                      'The verified peer never went on standby')
-            if failure == 'refused':
-                swarm.reject_handshakes = 1
-            else:
+            if failure == 'silent':
                 swarm.stall_handshakes = 1
-            wait_retry = read(swarm, held, PIECE, 16 * PIECE)
-            assert swarm.connections == 3 and wait_retry < 8, (swarm.connections, wait_retry)
+            else:
+                swarm.reject_handshakes = refusals
+            wait_retry = read(swarm, held, PIECE, (160 if router else 16) * PIECE)
+            assert swarm.connections == 2 + refusals and wait_retry < 8, (swarm.connections, wait_retry)
             observation = discovery(request)
             counts = observation['counts']
+            assert counts['fast_retries'] == refusals and counts['second_fast_retries'] == refusals - 1
             assert counts['attempts'] >= 3 and counts['handshakes'] >= 2, counts
             assert counts['network']['ipv4_other']['first_attempts'] == 1, counts
             errors = counts['setup_failures']
             if failure == 'silent':
                 assert errors.get('handshake_timeout') == 1, errors
             else:
-                assert errors.get('handshake_closed', 0) + errors.get('handshake_io', 0) == 1, errors
+                assert errors.get('handshake_closed', 0) + errors.get('handshake_io', 0) == refusals, errors
             assert observation['trackers']['answered'] and '127.0.0.1' not in json.dumps(observation)
             assert swarm.info_hash.hex() not in json.dumps(observation)
-            assert status(request)['cache']['evictions'] > 0
+            cache = status(request)['cache']
+            assert cache['evictions'] > 0
+            if router:
+                assert cache['slots'] == 12 and cache['peak_reserved_bytes'] <= 96 << 20
+                assert cache['reservations_denied'] == 0
             retry_waits[failure] = round(wait_retry, 3)
-        mark(f'the same range survives a {failure} reconnect after a pause ({wait_retry:.2f} s)')
+        mark(f'the same range survives reconnect after a pause ({failure}, {wait_retry:.2f} s)')
 
 # The first server delivers verified pieces and goes away on pause.
 # One silent peer or twenty choked peers occupy all the slots with

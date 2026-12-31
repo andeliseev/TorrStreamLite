@@ -650,6 +650,7 @@ async fn async_main(mut opts: Opts, cancel: CancellationToken) -> anyhow::Result
         connect: Some(ConnectionOptions {
             proxy_url: opts.socks_url.take(),
             enable_tcp: !opts.disable_tcp_connect,
+            outgoing_utp: false,
             peer_opts: Some(PeerConnectionOptions {
                 connect_timeout: Some(opts.peer_connect_timeout),
                 read_write_timeout: Some(opts.peer_read_write_timeout),

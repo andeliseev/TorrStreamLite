@@ -1,7 +1,7 @@
 //! Numeric diagnostics for one loaded torrent. Only fixed labels can be recorded.
 //! No addresses, client strings, torrent identifiers or error text.
 use super::{PeerState, TorrentStateLive};
-use crate::Error;
+use crate::{Error, stream_connect::ConnectionKind};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -30,6 +30,10 @@ fn network(addr: SocketAddr) -> &'static str {
 #[derive(Default, Serialize)]
 struct Counts {
     attempts: u64,
+    fast_retries: u64,
+    second_fast_retries: u64,
+    utp_handshakes: u64,
+    tcp_and_utp_failed: u64,
     connected: u64,
     handshakes: u64,
     unchoked: u64,
@@ -55,6 +59,12 @@ struct Counts {
 pub(super) struct Report(Mutex<Counts>);
 
 impl Report {
+    pub(super) fn fast_retry(&self, second: bool) {
+        let mut c = self.0.lock();
+        c.fast_retries += 1;
+        c.second_fast_retries += u64::from(second);
+    }
+
     pub(super) fn shared_piece(&self) {
         self.0.lock().shared_verified_pieces += 1;
     }
@@ -76,9 +86,10 @@ impl Report {
         c.connected += 1;
         c.network.entry(network(addr)).or_default().connected += 1;
     }
-    pub(super) fn handshake(&self, addr: SocketAddr) {
+    pub(super) fn handshake(&self, addr: SocketAddr, kind: ConnectionKind) {
         let mut c = self.0.lock();
         c.handshakes += 1;
+        c.utp_handshakes += u64::from(matches!(kind, ConnectionKind::Utp));
         c.network.entry(network(addr)).or_default().handshakes += 1;
     }
     pub(super) fn pex(&self, added: u64, admitted: u64, ignored: u64) {
@@ -129,10 +140,17 @@ impl Report {
         let mut c = self.0.lock();
         let kind = match state {
             PeerState::Connecting(_) => {
+                if matches!(error, Some(Connect { .. })) {
+                    c.tcp_and_utp_failed += 1;
+                }
                 let reason = match error {
-                    Some(TcpConnect(librqbit_dualstack_sockets::Error::Connect(e))) => match e
-                        .kind()
-                    {
+                    Some(
+                        TcpConnect(librqbit_dualstack_sockets::Error::Connect(e))
+                        | Connect {
+                            tcp: librqbit_dualstack_sockets::Error::Connect(e),
+                            ..
+                        },
+                    ) => match e.kind() {
                         ErrorKind::ConnectionRefused => "tcp_refused",
                         ErrorKind::ConnectionReset => "tcp_reset",
                         ErrorKind::TimedOut => "tcp_timeout",
@@ -153,7 +171,7 @@ impl Report {
                     Some(DeserializeHandshake(_)) => "invalid_handshake",
                     Some(PeerDisconnectedReadingHandshake) => "handshake_closed",
                     Some(ReadHandshake(_) | WriteHandshake(_)) => "handshake_io",
-                    Some(TcpConnect(_)) => "tcp_error",
+                    Some(TcpConnect(_) | Connect { .. }) => "tcp_error",
                     _ => "other_setup",
                 };
                 *c.setup_failures.entry(reason).or_default() += 1;
@@ -221,8 +239,10 @@ impl TorrentStateLive {
         json!({
             "pool": {"known": known, "limit": super::MAX_RAM_CANDIDATES, "seen":s.seen,
                 "queued":s.queued, "connecting":s.connecting, "connected":s.live,
+                "connected_tcp":s.live_tcp, "connected_utp":s.live_utp,
                 "connected_seeders":s.live_seeders, "delivered_verified":delivered,
                 "standby":s.not_needed, "backoff":s.dead},
+            "utp_fallback":self.shared.connector.utp_fallback(),
             "dht": dht, "ipv4_only": session.map(|s| s.ipv4_only),
             "needs_more_peers":self.recovery.low_buffer.load(Relaxed),
             "counts": &*self.report.0.lock(),

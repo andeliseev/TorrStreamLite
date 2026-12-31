@@ -4,6 +4,12 @@ What changed in each version of TorrStream Lite. The newest is at the top; each 
 
 ## Unreleased
 
+- When the video buffer repeatedly runs out, the server searches for more peers sooner. It also gives a peer that previously sent verified video a second quick chance to reconnect if playback still needs data.
+- TorrStream Lite now tries outgoing µTP by default when TCP is slow or refused. Use `--no-utp` to connect to peers over TCP only. The default cache stays at 96 MiB and the peer limit stays at 20.
+- Open **Download** to see whether each peer uses TCP or µTP alongside its speed and received bytes.
+
+**Known issue.** Lampa can still skip to the next episode after a long pause if the TV disconnects and never requests the current episode again.
+
 ## 0.2.17 (2026-12-27)
 
 - Movies with 2 MiB torrent pieces can start sooner and buffer less when peer speeds vary. Several peers can now finish the same piece together and keep the parts already downloaded if one peer disconnects. The default cache stays at 96 MiB.

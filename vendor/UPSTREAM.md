@@ -8,6 +8,7 @@ License: Apache-2.0, retained at `rqbit/LICENSE`. Source authorship and package 
 
 Local changes supporting bounded RAM streaming:
 
+- `session.rs` and `stream_connect.rs` add optional outbound µTP fallback on a separate ephemeral UDP socket. The connector never accepts inbound streams or announces this socket. It preserves the proxy path and the incoming listener settings. The CLI and traffic simulator keep their original defaults.
 - `piece_tracker/blocks.rs`, `piece_tracker.rs`, `torrent_state/live/{mod,peer/mod,peer_report}.rs` let peers share distinct blocks of RAM pieces of 2 MiB or more, adjust each request window to observed delivery intervals, reassign overdue requests, preserve received blocks on disconnect, retry failed shared hashes from one source and report per-load counters.
 - `storage/mod.rs`: opt-in cache-slot, pre-request reservation (with a check for protected pieces, not a list), and release hooks, including forwarding through boxed storage.
 - `torrent_state/initializing.rs`: ephemeral storage starts with an empty bitfield without scanning nonexistent files.
@@ -29,11 +30,11 @@ Local changes supporting bounded RAM streaming:
 
 - `torrent_state/live/{mod.rs,peer/mod.rs,recovery.rs}`: when a connection slot opens, prefer queued peers with verified deliveries and lower piece times. Serialize RAM candidate admission across discovery sources. On a blocked RAM read, retire an unresponsive connection if normal takeovers did not work. Track useful data separately from control traffic. Limit extra discovery to short, non-announcing DHT lookups on public torrents with DHT enabled.
 - `piece_tracker.rs`, `torrent_state/streaming.rs`: expose stalled ownership and blocked readers to the RAM scheduler. Report contiguous verified bytes from a file-relative read position with a caller-provided limit.
-- `torrent_state/live/{mod.rs,peer/mod.rs}`: resume standby peers when a held HTTP response starts moving again. For outgoing RAM connections the connect timeout covers setup through the first bitfield or Have. One verified piece earns one early retry after a transport failure, including a refused or silent handshake.
+- `torrent_state/live/{mod.rs,peer/mod.rs,peer_report.rs}` and `torrent_state/streaming.rs` resume standby peers when a held HTTP response starts moving again. For outgoing RAM connections the connect timeout covers setup through the first bitfield or Have. Verified video allows one fast transport retry and a second if a read is blocked or the buffer is running low. Per-load counters cover both attempts and µTP handshakes.
 - `torrent_state/live/recovery.rs` gives a late peer its own read timeout from connection or last delivered chunk when no replacement is queued. A long wait for the missing piece cannot exhaust the new peer's allowance.
 
 - `piece_tracker.rs` and `torrent_state/live/mod.rs` keep existing RAM reservations during the first second without readers. A new reader immediately restores normal window pruning.
-- `torrent_state/live/recovery.rs` accepts a low-buffer signal for earlier bounded DHT discovery with free slots. The ordinary blocked-reader lookup remains available with a full pool. Both triggers use one cooldown and the existing public-torrent restrictions.
+- `torrent_state/live/recovery.rs` accepts a low-buffer signal for earlier bounded DHT discovery with free slots. The ordinary blocked-reader lookup remains available with a full pool. Both triggers share three rounds spaced at least 15 seconds apart, then one per minute. The existing public-torrent restrictions still apply.
 - `dht_utils.rs` and `torrent_state/live/{mod.rs,peer_report.rs}` expose aggregate tracker answers, candidate pool states, outgoing connection stages and failure reasons, extra discovery and cancelled reservations. In RAM mode zero-port addresses and IPv6 addresses on IPv4-only sessions are rejected before reaching the candidate table.
 
 - `dht/src/dht.rs` and `torrent_state/live/recovery.rs` rotate the roots of extra DHT lookups within a bounded set. Recovery examines up to 256 replies while admitting at most 32 new addresses. The regular DHT stream keeps its existing roots.

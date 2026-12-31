@@ -79,6 +79,7 @@
       session: hash + ":1", sampled_at_ms: performance.now(), peer_limit: 20,
       peers: Array.from({length: 8}, (_, i) => ({
         address: "192.0.2." + (i + 1) + ":51413", client: "BitTorrent",
+        protocol: i % 3 === 1 ? "utp" : "tcp",
         connections: 1, received_bytes: (60 - i * 4 + performance.now() / 1000 * (8 - i) * .064) * MiB,
       })),
       events: [

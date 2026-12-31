@@ -1,9 +1,10 @@
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use librqbit_dualstack_sockets::ConnectOpts;
-use librqbit_utp::{BindDevice, UtpSocketUdp};
+use librqbit_utp::{BindDevice, SocketOpts, UtpSocketUdp, UtpSocketUdpOpts};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 use crate::{
@@ -38,6 +39,8 @@ pub struct ConnectionOptions {
     pub proxy_url: Option<String>,
     // TCP outgoing connections are enabled by default
     pub enable_tcp: bool,
+    /// Try uTP as a fallback without enabling an incoming BitTorrent listener.
+    pub outgoing_utp: bool,
     pub peer_opts: Option<PeerConnectionOptions>,
 }
 
@@ -45,6 +48,7 @@ impl Default for ConnectionOptions {
     fn default() -> Self {
         Self {
             enable_tcp: true,
+            outgoing_utp: false,
             proxy_url: None,
             peer_opts: None,
         }
@@ -63,6 +67,7 @@ pub(crate) struct StreamConnectorArgs {
     pub enable_tcp: bool,
     pub socks_proxy_config: Option<SocksProxyConfig>,
     pub utp_socket: Option<Arc<UtpSocketUdp>>,
+    pub outgoing_utp: Option<CancellationToken>,
     pub bind_device: Option<BindDevice>,
     pub ipv4_only: bool,
 }
@@ -133,12 +138,46 @@ pub(crate) struct StreamConnector {
     enable_tcp: bool,
     bind_device: Option<BindDevice>,
     utp_socket: Option<Arc<librqbit_utp::UtpSocketUdp>>,
+    utp_fallback: bool,
     stats: ConnectStatsAtomic,
     ipv4_only: bool,
 }
 
 impl StreamConnector {
-    pub async fn new(config: StreamConnectorArgs) -> anyhow::Result<Self> {
+    pub async fn new(mut config: StreamConnectorArgs) -> anyhow::Result<Self> {
+        let mut utp_fallback = false;
+        if config.enable_tcp
+            && config.socks_proxy_config.is_none()
+            && config.utp_socket.is_none()
+            && let Some(cancellation_token) = config.outgoing_utp
+        {
+            // No accept loop, announced port or UPnP. Cap the extra stream
+            // buffers separately from the shared video cache.
+            let bind = if config.ipv4_only {
+                SocketAddr::from(([0; 4], 0))
+            } else {
+                SocketAddr::from(([0; 16], 0))
+            };
+            let opts = SocketOpts {
+                cancellation_token,
+                max_live_vsocks: NonZeroUsize::new(8),
+                vsock_rx_bufsize_bytes: NonZeroUsize::new(256 * 1024),
+                vsock_tx_bufsize_bytes_initial: NonZeroUsize::new(16 * 1024),
+                vsock_tx_bufsize_bytes_max: NonZeroUsize::new(32 * 1024),
+                dont_wait_for_lastack: true,
+                ..Default::default()
+            };
+            let udp = UtpSocketUdpOpts {
+                bind_device: config.bind_device.as_ref(),
+            };
+            match UtpSocketUdp::new_udp_with_opts(bind, opts, udp).await {
+                Ok(socket) => {
+                    config.utp_socket = Some(socket);
+                    utp_fallback = true;
+                }
+                Err(e) => tracing::warn!("Outgoing uTP unavailable, continuing with TCP: {e}"),
+            }
+        }
         #[allow(clippy::single_match)]
         match (
             config.socks_proxy_config.is_some(),
@@ -157,6 +196,7 @@ impl StreamConnector {
             proxy_config: config.socks_proxy_config,
             enable_tcp: config.enable_tcp,
             utp_socket: config.utp_socket,
+            utp_fallback,
             bind_device: config.bind_device,
             stats: Default::default(),
             ipv4_only: config.ipv4_only,
@@ -207,6 +247,10 @@ impl StreamConnector {
 
     pub fn stats(&self) -> &ConnectStatsAtomic {
         &self.stats
+    }
+
+    pub fn utp_fallback(&self) -> bool {
+        self.utp_fallback
     }
 
     pub async fn connect(
@@ -267,8 +311,19 @@ impl StreamConnector {
                 }
             }
 
+            // A refused TCP address with no UDP peer must not occupy a slot
+            // for the full setup timeout. Slow TCP can still win the race.
+            let connect = async {
+                if self.utp_fallback {
+                    tokio::time::timeout(Duration::from_millis(1500), sock.connect(addr))
+                        .await
+                        .map_err(|_| librqbit_utp::Error::RemoteInactiveForTooLong)?
+                } else {
+                    sock.connect(addr).await
+                }
+            };
             let conn = self
-                .with_stat(ConnectionKind::Utp, addr.is_ipv6(), sock.connect(addr))
+                .with_stat(ConnectionKind::Utp, addr.is_ipv6(), connect)
                 .await?;
 
             debug!(?addr, "connected over uTP");
@@ -300,11 +355,11 @@ impl StreamConnector {
                         },
                         Ok(None) => {
                             tcp_err = Some(None);
-                            tcp_failed_notify.notify_waiters();
+                            tcp_failed_notify.notify_one();
                         }
                         Err(e) => {
                             tcp_err = Some(Some(e));
-                            tcp_failed_notify.notify_waiters();
+                            tcp_failed_notify.notify_one();
                         }
                     }
                 },

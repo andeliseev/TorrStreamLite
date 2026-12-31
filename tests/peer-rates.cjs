@@ -18,6 +18,7 @@ function sample(time, bytes, options = {}) {
         : [
             {
               address: "127.0.0.1:6881",
+              protocol: options.protocol ?? "tcp",
               received_bytes: bytes,
               connections: options.connections ?? 1,
             },
@@ -86,4 +87,15 @@ assert.equal(
   1,
   "Only the latest bounded snapshot is retained",
 );
-console.log("PASS peer rates, reconnects, teardown, and stale samples");
+const switched = sample(5500, 10000000, { protocol: "utp" })[0];
+assert.equal(switched.protocol, "utp");
+assert.equal(
+  switched.download_bps,
+  null,
+  "Switching transport resets the rate",
+);
+assert.equal(
+  sample(6500, 10100000, { protocol: "utp" })[0].download_bps,
+  100000,
+);
+console.log("PASS peer rates, transport changes, reconnects and stale samples");

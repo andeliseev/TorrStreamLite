@@ -202,6 +202,10 @@ def main():
             assert status['cache']['evictions'] > 0, status['cache']
             resident_mib = round((status['resident_bytes'] or 0) / 1048576, 2)
             mark('a torrent from a local peer streams byte for byte, through a cache smaller than the file')
+            details = api(base, '/api/peers')
+            assert details['discovery']['utp_fallback']
+            assert [peer['protocol'] for peer in details['peers']] == ['tcp']
+            mark('µTP fallback is on by default and diagnostics identify the TCP peer')
 
             api(base, '/api/torrents', method='DELETE')
             deadline = time.monotonic() + PATIENCE
@@ -217,11 +221,12 @@ def main():
             # A router's kernel may have no IPv6. The server then opens IPv4 sockets only,
             # which this option asks for where there is IPv6.
             log = report.with_suffix('.ipv4.log')
-            process, base = start(log, '--ipv4-only')
+            process, base = start(log, '--ipv4-only', '--no-utp')
             add_torrent(base)
             read_range(base, 2 * PIECE + 5, PIECE + 3)
+            assert not api(base, '/api/peers')['discovery']['utp_fallback']
             end(process, log)
-            mark('starts and streams with IPv4 only')
+            mark('starts and streams with IPv4 only and µTP disabled')
 
             report.write_text(json.dumps({
                 'passed': passed, 'command': command, 'version': version,

@@ -182,6 +182,7 @@ impl TestHarness {
                 connect: Some(ConnectionOptions {
                     proxy_url: None,
                     enable_tcp: listen_mode.tcp_enabled(),
+                    outgoing_utp: false,
                     peer_opts: Some(PeerConnectionOptions {
                         connect_timeout: Some(Duration::from_secs(1)),
                         read_write_timeout: Some(Duration::from_secs(32)),
@@ -271,6 +272,7 @@ impl TestHarness {
                 connect: Some(ConnectionOptions {
                     proxy_url: None,
                     enable_tcp: true,
+                    outgoing_utp: false,
                     peer_opts: Some(PeerConnectionOptions {
                         connect_timeout: Some(Duration::from_secs(1)),
                         read_write_timeout: Some(Duration::from_secs(32)),

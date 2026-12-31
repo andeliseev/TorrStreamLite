@@ -655,7 +655,13 @@ async function readPeers(run) {
       const address = document.createElement("td");
       address.textContent = peer.address;
       const client = document.createElement("small");
-      client.textContent = peer.client || "Unknown client";
+      if (peer.protocol === "tcp" || peer.protocol === "utp") {
+        const protocol = document.createElement("span");
+        protocol.className = "peer-protocol";
+        protocol.textContent = peer.protocol === "utp" ? "µTP" : "TCP";
+        client.append(protocol, " ");
+      }
+      client.append(peer.client || "Unknown client");
       address.append(client);
       const rate = document.createElement("td");
       rate.textContent =

@@ -145,6 +145,10 @@ impl TorrentStreams {
 
     // A waker means a read actually returned Pending. A full HTTP send
     // queue (for example during a pause) does not count as a blocked read.
+    pub(crate) fn has_blocked_reader(&self) -> bool {
+        self.streams.iter().any(|s| s.waker.is_some())
+    }
+
     pub(crate) fn waiting_for(&self, lengths: &Lengths, piece: u32) -> bool {
         self.streams.iter().any(|s| {
             s.waker.is_some()

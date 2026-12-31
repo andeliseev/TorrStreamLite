@@ -940,6 +940,19 @@ button.stat:hover {
   color: var(--muted);
   font-size: 11px;
 }
+.peer-protocol {
+  display: inline-block;
+  min-width: 32px;
+  margin: 2px 2px 0 0;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--side);
+  color: var(--text);
+  font-size: 10px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+}
 .empty-note {
   padding: 18px 0;
   color: var(--muted);

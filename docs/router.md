@@ -136,7 +136,7 @@ Open <http://192.168.1.1:8090> in a browser, and play something ([Use it](#use-i
 
 ### Start it when the router boots
 
-Once the first start has worked, stop that server with Ctrl-C and copy the start script from the same folder on the Mac. If the router's address in your home network isn't `192.168.1.1`, change the `LISTEN=` line at the top of `S99torrstream-lite` first. The cache size (`CACHE_MIB`), the number of peers (`PEERS`) and other options (`EXTRA`) are set there too.
+Once the first start has worked, stop that server with Ctrl-C and copy the start script from the same folder on the Mac. If the router's address in your home network isn't `192.168.1.1`, change the `LISTEN=` line at the top of `S99torrstream-lite` first. The cache size (`CACHE_MIB`), the number of peers (`PEERS`) and other options (`EXTRA`) are set there too. By default the server also tries outgoing µTP over UDP when TCP is slow or refused. To use TCP alone for peer connections, set `EXTRA="--no-utp"`. **Download** shows the current protocol next to each client.
 
 ```sh
 ssh root@192.168.1.1 'cat > /opt/etc/init.d/S99torrstream-lite && chmod 755 /opt/etc/init.d/S99torrstream-lite' < S99torrstream-lite

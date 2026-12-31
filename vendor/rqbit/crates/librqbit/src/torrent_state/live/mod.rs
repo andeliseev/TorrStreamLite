@@ -1363,7 +1363,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
     fn on_handshake(&self, handshake: Handshake, ckind: ConnectionKind) -> anyhow::Result<()> {
         if !self.incoming {
-            self.state.report.handshake(self.addr);
+            self.state.report.handshake(self.addr, ckind);
         }
         self.state.set_peer_live(self.addr, handshake, ckind);
         Ok(())
@@ -1646,22 +1646,23 @@ impl PeerHandler {
             return Ok(());
         }
 
-        // Even the first normal retry (10–20 s) can outlast the TV's
-        // buffer. A previously working address may reject the first
-        // handshake after a pause. Give it one early retry, never a loop.
-        // A protocol or verification failure consumes the chance too.
-        let quick_retry = self.state.files.ram_cache_slots().is_some()
-            && pe.value_mut().take_retry()
+        // A verified peer can reject more than one reconnect after a pause.
+        // A protocol or verification failure clears both early chances.
+        use peer::Retry;
+        let transport_failure = self.state.files.ram_cache_slots().is_some()
             && (closed
                 || matches!(
                     error,
                     Error::TcpConnect(_)
+                        | Error::UtpConnect(_)
+                        | Error::Connect { .. }
                         | Error::ReadHandshake(_)
                         | Error::WriteHandshake(_)
                         | Error::PeerDisconnectedReadingHandshake
                         | Error::Timeout("connecting" | "waiting for initial bitfield")
                 ));
-        let backoff = if quick_retry {
+        let retry = pe.value_mut().take_retry(transport_failure);
+        let backoff = if retry == Retry::Fast {
             Some(Duration::from_secs(1))
         } else {
             pe.value_mut().stats.backoff.next()
@@ -1684,7 +1685,20 @@ impl PeerHandler {
                 format!("[{}][addr={}]wait_for_peer", self.state.shared.id, handle),
                 async move {
                     trace!("waiting to reconnect again");
-                    tokio::time::sleep(dur).await;
+                    // Use the same task and deadline for both paths. A stale
+                    // second timer must never wake a later failed connection.
+                    let deadline = tokio::time::Instant::now() + dur;
+                    let early_second = if retry == Retry::IfBlocked {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        self.state.streams.has_blocked_reader()
+                            || (self.state.recovery.low_buffer.load(Ordering::Relaxed)
+                                && self.state.streams.streamed_file_ids().next().is_some())
+                    } else {
+                        false
+                    };
+                    if !early_second {
+                        tokio::time::sleep_until(deadline).await;
+                    }
                     trace!("finished waiting");
                     let should_requeue = self
                         .state
@@ -1712,6 +1726,9 @@ impl PeerHandler {
                         })
                         .unwrap_or(false);
                     if should_requeue {
+                        if retry == Retry::Fast || early_second {
+                            self.state.report.fast_retry(early_second);
+                        }
                         self.state
                             .peer_queue_tx
                             .send(handle)

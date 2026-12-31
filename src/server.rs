@@ -735,6 +735,7 @@ async fn peer_details(State(state): State<Arc<AppState>>) -> Response {
                 .map(|(address, peer)| {
                     json!({
                         "address":address, "client":peer.client_name,
+                        "protocol":peer.conn_kind,
                         "received_bytes":peer.counters.fetched_bytes,
                         "connections":peer.counters.connections
                     })

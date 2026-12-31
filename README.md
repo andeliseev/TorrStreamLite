@@ -53,7 +53,7 @@ If macOS asks whether TorrStream Lite may find devices on your local network, cl
 2. Click **Play** next to a file. It opens in VLC or IINA. For another player, click the copy button next to it and open that address in the player.
 3. When you're done, click **Stop & release RAM**. One torrent plays at a time, so stop it before you add the next one.
 
-**Download** in the sidebar shows connected peers, their speeds and how many peers are on standby. Open **Recent playback** there to see when the player stopped reading, the server waited for data or a peer was replaced.
+**Download** in the sidebar shows each peer’s current protocol (TCP or µTP), speed and received bytes, plus the number of peers on standby. Open **Recent playback** there to see when the player stopped reading, the server waited for data or a peer was replaced.
 
 **Cache used** counts all reserved space. The amount **ahead** counts only verified video the server can send from the current position up to the first gap or the end of the request. The time estimate uses the player's recent reading speed. It disappears during long pauses and may differ from actual viewing time, especially when the TV fills its own buffer in bursts.
 

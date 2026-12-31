@@ -749,6 +749,11 @@ impl Session {
                     enable_tcp: opts.connect.as_ref().map(|c| c.enable_tcp).unwrap_or(true),
                     socks_proxy_config: proxy_config,
                     utp_socket: listen_result.as_ref().and_then(|l| l.utp_socket.clone()),
+                    outgoing_utp: opts
+                        .connect
+                        .as_ref()
+                        .filter(|c| c.outgoing_utp && listen_result.is_none())
+                        .map(|_| token.child_token()),
                     bind_device: bind_device.clone(),
                     ipv4_only: opts.ipv4_only,
                 })
@@ -1897,6 +1902,65 @@ mod tests {
     use librqbit_core::torrent_metainfo::{TorrentMetaV1, torrent_from_bytes};
 
     use super::{is_bare_info_hash, torrent_file_from_info_bytes};
+
+    #[tokio::test]
+    async fn outgoing_utp_falls_back_without_announcing_a_port() {
+        use super::{ConnectionKind, ConnectionOptions, Session, SessionOptions};
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert!(!ConnectionOptions::default().outgoing_utp);
+        let session = Session::new_with_opts(
+            "__ram_only__".into(),
+            SessionOptions {
+                dht: None,
+                disable_local_service_discovery: true,
+                ipv4_only: true,
+                connect: Some(ConnectionOptions {
+                    outgoing_utp: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(session.listen_addr().is_none() && session.announce_port().is_none());
+        assert!(session.connector.utp_fallback());
+        let seed = librqbit_utp::UtpSocketUdp::new_udp(([127, 0, 0, 1], 0).into())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let client = async {
+                let (kind, mut rx, mut tx) =
+                    session.connector.connect(seed.bind_addr()).await.unwrap();
+                assert!(matches!(kind, ConnectionKind::Utp));
+                tx.write_all(b"request").await.unwrap();
+                let mut block = [0; 16 * 1024];
+                rx.read_exact(&mut block).await.unwrap();
+                assert!(block.iter().all(|&b| b == 42));
+            };
+            let server = async {
+                let mut peer = seed.accept().await.unwrap();
+                let mut msg = [0; 7];
+                peer.read_exact(&mut msg).await.unwrap();
+                assert_eq!(&msg, b"request");
+                peer.write_all(&[42; 16 * 1024]).await.unwrap();
+                peer.flush().await.unwrap();
+            };
+            tokio::join!(client, server);
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (kind, _, _) = session
+                .connector
+                .connect(tcp.local_addr().unwrap())
+                .await
+                .unwrap();
+            assert!(matches!(kind, ConnectionKind::Tcp));
+        })
+        .await
+        .unwrap();
+        session.stop().await;
+    }
 
     #[test]
     fn test_is_bare_info_hash() {

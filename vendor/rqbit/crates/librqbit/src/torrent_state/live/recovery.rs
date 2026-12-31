@@ -15,6 +15,7 @@ use std::{
 
 const ROTATE_AFTER: Duration = Duration::from_secs(2);
 const REFRESH_AFTER: Duration = Duration::from_secs(8);
+const FAST_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -30,7 +31,33 @@ pub(super) struct Counters {
 pub(super) struct Watch {
     blocked: Option<(u32, Instant)>,
     last_rotation: Option<Instant>,
-    last_refresh: Option<Instant>,
+    searches: SearchSchedule,
+}
+
+/// Try the three alternate DHT root groups sooner during a shortage.
+/// A brief recovery between pieces must not reset the burst limit.
+#[derive(Default)]
+struct SearchSchedule {
+    last: Option<Instant>,
+    rounds: u8,
+}
+
+impl SearchSchedule {
+    fn start_if_due(&mut self, now: Instant) -> bool {
+        if let Some(last) = self.last {
+            let elapsed = now.duration_since(last);
+            if elapsed >= REFRESH_INTERVAL * 2 {
+                self.rounds = 0;
+            } else if elapsed < FAST_REFRESH_INTERVAL
+                || (self.rounds >= 3 && elapsed < REFRESH_INTERVAL)
+            {
+                return false;
+            }
+        }
+        self.last = Some(now);
+        self.rounds = self.rounds.saturating_add(1);
+        true
+    }
 }
 
 impl Watch {
@@ -66,12 +93,9 @@ impl Watch {
             && !queued
             && live.peers.stats.queued.load(Relaxed) == 0
             && live.peers.stats.connecting.load(Relaxed) == 0
-            && self
-                .last_refresh
-                .is_none_or(|t| t.elapsed() >= REFRESH_INTERVAL)
             && live.discovery_needed(stalled)
+            && self.searches.start_if_due(Instant::now())
         {
-            self.last_refresh = Some(Instant::now());
             live.refresh_discovery(stalled);
         }
     }
@@ -289,5 +313,27 @@ impl TorrentStateLive {
                 Ok(())
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn three_distinct_root_groups_then_back_off_until_quiet() {
+        let mut schedule = SearchSchedule::default();
+        let start = Instant::now();
+        let mut search = |seconds| schedule.start_if_due(start + Duration::from_secs(seconds));
+        assert!(search(0));
+        assert!(!search(8));
+        assert!(search(15));
+        assert!(search(30));
+        assert!(!search(45));
+        assert!(!search(89));
+        assert!(search(90));
+        assert!(!search(105));
+        assert!(search(210));
+        assert!(search(225));
     }
 }

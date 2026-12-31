@@ -21,6 +21,7 @@ class PeerRates {
       const valid =
         old &&
         old.connections === peer.connections &&
+        old.protocol === peer.protocol &&
         peer.received_bytes >= old.received_bytes;
       return {
         ...peer,

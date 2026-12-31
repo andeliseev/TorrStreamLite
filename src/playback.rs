@@ -105,10 +105,17 @@ impl Stream {
 
 // One sample per watchdog tick. Ignore startup bursts and never combine
 // two HTTP ranges, even if a seek keeps the same torrent open.
+struct BufferSample {
+    at: Instant,
+    position: u64,
+    verified: u64,
+    blocked: bool,
+}
+
 #[derive(Default)]
 struct BufferMonitor {
     id: Option<u64>,
-    samples: VecDeque<(Instant, u64, u64)>,
+    samples: VecDeque<BufferSample>,
 }
 
 impl BufferMonitor {
@@ -119,12 +126,13 @@ impl BufferMonitor {
         position: u64,
         verified: u64,
         ready: u64,
+        waiting_for_data: bool,
     ) -> bool {
         if self.id != Some(id)
             || self
                 .samples
                 .back()
-                .is_some_and(|(t, _, _)| now.duration_since(*t) > SLOW)
+                .is_some_and(|s| now.duration_since(s.at) > SLOW)
         {
             self.samples.clear();
             self.id = Some(id);
@@ -132,17 +140,32 @@ impl BufferMonitor {
         if self.samples.len() == 9 {
             self.samples.pop_front();
         }
-        self.samples.push_back((now, position, verified));
-        let Some(&(at, start, downloaded)) = self.samples.front() else {
+        self.samples.push_back(BufferSample {
+            at: now,
+            position,
+            verified,
+            blocked: waiting_for_data && ready == 0,
+        });
+        let start = &self.samples[0];
+        let duration = now.duration_since(start.at);
+        let consumed = position.saturating_sub(start.position);
+        if duration < Duration::from_secs(6)
+            || ready as u128 * duration.as_millis() >= u128::from(consumed) * 20_000
+        {
             return false;
-        };
-        let duration = now.duration_since(at);
-        let consumed = position.saturating_sub(start);
-        // Only ask for more peers when verified throughput falls behind
-        // and the contiguous buffer covers less than 20 seconds of reads.
-        duration >= Duration::from_secs(6)
-            && consumed > verified.saturating_sub(downloaded)
-            && (ready as u128 * duration.as_millis()) < u128::from(consumed) * 20_000
+        }
+        // When each piece goes straight to the TV, consumption equals
+        // verified throughput even if every piece leaves a gap. Count two
+        // distinct blocked offsets, not repeated samples of one slow read.
+        let mut waits = self
+            .samples
+            .iter()
+            .filter(|s| s.blocked)
+            .map(|s| s.position);
+        consumed > verified.saturating_sub(start.verified)
+            || waits
+                .next()
+                .is_some_and(|first| waits.any(|pos| pos != first))
     }
 }
 
@@ -258,8 +281,14 @@ impl Playback {
         if !sending && waiting >= Duration::from_secs(4) && ready == 0 {
             return true;
         }
-        self.monitor
-            .draining(Instant::now(), id, position, verified, ready)
+        self.monitor.draining(
+            Instant::now(),
+            id,
+            position,
+            verified,
+            ready,
+            !sending && waiting >= SLOW,
+        )
     }
 
     fn primary(&self) -> Option<&Stream> {
@@ -348,14 +377,46 @@ mod tests {
         let mut monitor = BufferMonitor::default();
         let now = Instant::now();
         for n in 0..6 {
-            assert!(!monitor.draining(now + Duration::from_secs(n), 1, n * 100, n * 40, 1000));
+            assert!(!monitor.draining(
+                now + Duration::from_secs(n),
+                1,
+                n * 100,
+                n * 40,
+                1000,
+                false
+            ));
         }
-        assert!(monitor.draining(now + Duration::from_secs(6), 1, 600, 240, 1000));
-        assert!(!monitor.draining(now + Duration::from_secs(7), 1, 700, 280, 3000));
-        assert!(!monitor.draining(now + Duration::from_secs(8), 1, 800, 900, 100));
-        assert!(!monitor.draining(now + Duration::from_secs(9), 2, 5000, 900, 100));
-        assert!(!monitor.draining(now + Duration::from_secs(20), 2, 9000, 900, 100));
+        assert!(monitor.draining(now + Duration::from_secs(6), 1, 600, 240, 1000, false));
+        assert!(!monitor.draining(now + Duration::from_secs(7), 1, 700, 280, 3000, false));
+        assert!(!monitor.draining(now + Duration::from_secs(8), 1, 800, 900, 100, false));
+        assert!(!monitor.draining(now + Duration::from_secs(9), 2, 5000, 900, 100, false));
+        assert!(!monitor.draining(now + Duration::from_secs(20), 2, 9000, 900, 100, false));
         assert_eq!(monitor.samples.len(), 1);
+    }
+
+    #[test]
+    fn starvation_can_hide_behind_matching_download_and_delivery_rates() {
+        let start = Instant::now();
+        let mut monitor = BufferMonitor::default();
+        let mut tick = |n, piece, waiting, ready| {
+            let position = piece << 23;
+            monitor.draining(
+                start + Duration::from_secs(n),
+                1,
+                position,
+                position,
+                ready,
+                waiting,
+            )
+        };
+        for n in 0..6 {
+            assert!(!tick(n, n / 3, n >= 4, 0));
+        }
+        assert!(!tick(6, 1, true, 0)); // Same blocked offset.
+        assert!(!tick(7, 2, false, 0)); // Waiting for the player.
+        assert!(tick(8, 2, true, 0));
+        assert!(!tick(9, 3, false, 96 << 20));
+        assert!(!tick(20, 4, true, 0)); // No stale waits after a pause.
     }
 
     #[test]

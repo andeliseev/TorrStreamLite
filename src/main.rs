@@ -27,6 +27,9 @@ pub struct Config {
     peers: u16,
     #[arg(long)]
     no_dht: bool,
+    /// Use only TCP for outgoing peer connections, disabling the µTP fallback.
+    #[arg(long)]
+    no_utp: bool,
     /// Release an idle torrent after this many seconds (0 disables).
     #[arg(long, default_value_t = 300)]
     idle_seconds: u64,
@@ -103,6 +106,7 @@ async fn run(config: Config) -> Result<()> {
             disable_local_service_discovery: true,
             ipv4_only,
             connect: Some(ConnectionOptions {
+                outgoing_utp: !config.no_utp,
                 peer_opts: Some(PeerConnectionOptions {
                     connect_timeout: Some(Duration::from_secs(5)),
                     read_write_timeout: Some(Duration::from_secs(15)),
