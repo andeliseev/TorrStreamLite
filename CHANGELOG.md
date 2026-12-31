@@ -4,6 +4,8 @@ What changed in each version of TorrStream Lite. The newest is at the top; each 
 
 ## Unreleased
 
+## 0.2.18 (2026-12-31)
+
 - When the video buffer repeatedly runs out, the server searches for more peers sooner. It also gives a peer that previously sent verified video a second quick chance to reconnect if playback still needs data.
 - TorrStream Lite now tries outgoing µTP by default when TCP is slow or refused. Use `--no-utp` to connect to peers over TCP only. The default cache stays at 96 MiB and the peer limit stays at 20.
 - Open **Download** to see whether each peer uses TCP or µTP alongside its speed and received bytes.
